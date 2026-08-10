@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>N3DAXA RPG Online</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main class="game-shell">
+
+    <section id="login-screen" class="panel">
+        <div class="logo">N3DAXA</div>
+        <h1>RPG Online</h1>
+        <p>Entra con un nombre temporal y comparte el mundo con otros jugadores.</p>
+
+        <form id="login-form">
+            <label for="player-name">Nombre</label>
+            <input id="player-name" type="text" maxlength="16"
+                   autocomplete="off" placeholder="Ej. Elia" required>
+            <button type="submit">Entrar al mundo</button>
+        </form>
+
+        <p id="connection-message" class="status">Sin conexión</p>
+    </section>
+
+    <section id="game-screen" class="game-screen hidden">
+        <header class="topbar">
+            <div>
+                <strong>N3DAXA RPG</strong>
+                <span id="player-count">0 jugadores</span>
+            </div>
+            <div id="connection-status">Conectando...</div>
+        </header>
+
+        <div class="game-layout">
+            <div class="canvas-wrapper">
+                <canvas id="game" width="1200" height="800"></canvas>
+            </div>
+
+            <aside class="chat">
+                <div class="chat-header">
+                    <strong>Chat</strong>
+                </div>
+
+                <div id="chat-messages" class="chat-messages"></div>
+
+                <form id="chat-form" class="chat-form">
+                    <input id="chat-input" type="text" maxlength="160"
+                           autocomplete="off" placeholder="Escribe un mensaje...">
+                    <button type="submit">Enviar</button>
+                </form>
+            </aside>
+        </div>
+
+        <footer class="controls">
+            <span>WASD / Flechas para moverte · Enter para escribir</span>
+            <span id="player-name-display"></span>
+        </footer>
+    </section>
+
+</main>
+<script src="/game.js"></script>
+</body>
+</html>
