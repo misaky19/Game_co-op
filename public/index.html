@@ -2,7 +2,7 @@
 <html lang="es">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>N3DAXA RPG Online</title>
     <link rel="stylesheet" href="/style.css">
 </head>
@@ -26,21 +26,34 @@
 
     <section id="game-screen" class="game-screen hidden">
         <header class="topbar">
-            <div>
+            <div class="topbar-left">
                 <strong>N3DAXA RPG</strong>
                 <span id="player-count">0 jugadores</span>
             </div>
-            <div id="connection-status">Conectando...</div>
+            <div class="topbar-right">
+                <button id="toggle-chat-btn" class="chat-toggle-btn" type="button" aria-label="Alternar Chat">
+                    💬 <span class="chat-btn-text">Chat</span>
+                </button>
+                <div id="connection-status">Conectando...</div>
+            </div>
         </header>
 
         <div class="game-layout">
-            <div class="canvas-wrapper">
+            <div id="canvas-wrapper" class="canvas-wrapper">
                 <canvas id="game" width="1200" height="800"></canvas>
+                
+                <!-- Joystick Táctil para Móviles -->
+                <div id="joystick-container" class="joystick-container">
+                    <div id="joystick-base" class="joystick-base">
+                        <div id="joystick-knob" class="joystick-knob"></div>
+                    </div>
+                </div>
             </div>
 
-            <aside class="chat">
+            <aside id="chat-sidebar" class="chat">
                 <div class="chat-header">
                     <strong>Chat</strong>
+                    <button id="close-chat-btn" class="close-chat-btn" type="button" aria-label="Cerrar Chat">&times;</button>
                 </div>
 
                 <div id="chat-messages" class="chat-messages"></div>
@@ -54,7 +67,7 @@
         </div>
 
         <footer class="controls">
-            <span>WASD / Flechas para moverte · Enter para escribir</span>
+            <span id="controls-hint">WASD / Flechas / Joystick táctil para moverte</span>
             <span id="player-name-display"></span>
         </footer>
     </section>

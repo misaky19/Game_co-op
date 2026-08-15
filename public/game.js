@@ -13,7 +13,22 @@ const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const chatMessages = document.getElementById("chat-messages");
 
+const joystickContainer = document.getElementById("joystick-container");
+const joystickBase = document.getElementById("joystick-base");
+const joystickKnob = document.getElementById("joystick-knob");
+const toggleChatBtn = document.getElementById("toggle-chat-btn");
+const closeChatBtn = document.getElementById("close-chat-btn");
+const chatSidebar = document.getElementById("chat-sidebar");
+
 const keys = new Set();
+
+// Estado del Joystick Virtual
+const joystickState = {
+    active: false,
+    touchId: null,
+    dx: 0,
+    dy: 0
+};
 
 let socket = null;
 let myId = null;
@@ -38,6 +53,160 @@ let lastInputSent = 0;
 
 const INPUT_INTERVAL = 50;
 const REMOTE_SMOOTHING = 12;
+
+// Detección de pantalla táctil / móvil
+function initMobileDetection() {
+    const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0 || window.matchMedia('(pointer: coarse)').matches;
+
+    if (isTouchDevice) {
+        document.body.classList.add("is-touch");
+    }
+
+    window.addEventListener("touchstart", () => {
+        document.body.classList.add("is-touch");
+    }, { once: true, passive: true });
+}
+
+initMobileDetection();
+
+// Eventos de Chat en Móvil (Toggle / Close)
+if (toggleChatBtn) {
+    toggleChatBtn.addEventListener("click", () => {
+        chatSidebar.classList.toggle("open");
+    });
+}
+
+if (closeChatBtn) {
+    closeChatBtn.addEventListener("click", () => {
+        chatSidebar.classList.remove("open");
+    });
+}
+
+// Inicialización de Controles Táctiles (Joystick)
+function initJoystick() {
+    if (!joystickContainer || !joystickBase || !joystickKnob) return;
+
+    function handleStart(clientX, clientY, touchId = null) {
+        joystickState.active = true;
+        joystickState.touchId = touchId;
+        joystickContainer.classList.add("active");
+        handleMove(clientX, clientY);
+    }
+
+    function handleMove(clientX, clientY) {
+        if (!joystickState.active) return;
+
+        const rect = joystickBase.getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const centerY = rect.top + rect.height / 2;
+
+        const deltaX = clientX - centerX;
+        const deltaY = clientY - centerY;
+
+        const distance = Math.hypot(deltaX, deltaY);
+        const maxRadius = rect.width / 2;
+
+        const deadzone = 6;
+
+        if (distance < deadzone) {
+            joystickState.dx = 0;
+            joystickState.dy = 0;
+            joystickKnob.style.transform = `translate(0px, 0px)`;
+            return;
+        }
+
+        const clampedDistance = Math.min(distance, maxRadius);
+        const normX = deltaX / distance;
+        const normY = deltaY / distance;
+
+        joystickState.dx = normX * (clampedDistance / maxRadius);
+        joystickState.dy = normY * (clampedDistance / maxRadius);
+
+        const knobX = normX * clampedDistance;
+        const knobY = normY * clampedDistance;
+
+        joystickKnob.style.transform = `translate(${knobX}px, ${knobY}px)`;
+    }
+
+    function handleEnd() {
+        joystickState.active = false;
+        joystickState.touchId = null;
+        joystickState.dx = 0;
+        joystickState.dy = 0;
+        joystickContainer.classList.remove("active");
+        joystickKnob.style.transform = `translate(0px, 0px)`;
+    }
+
+    // Touch Events
+    joystickContainer.addEventListener("touchstart", event => {
+        event.preventDefault();
+        if (joystickState.active) return;
+
+        const touch = event.changedTouches[0];
+        handleStart(touch.clientX, touch.clientY, touch.identifier);
+    }, { passive: false });
+
+    window.addEventListener("touchmove", event => {
+        if (!joystickState.active) return;
+
+        for (let i = 0; i < event.changedTouches.length; i++) {
+            const touch = event.changedTouches[i];
+            if (touch.identifier === joystickState.touchId) {
+                event.preventDefault();
+                handleMove(touch.clientX, touch.clientY);
+                break;
+            }
+        }
+    }, { passive: false });
+
+    window.addEventListener("touchend", event => {
+        if (!joystickState.active) return;
+
+        for (let i = 0; i < event.changedTouches.length; i++) {
+            const touch = event.changedTouches[i];
+            if (touch.identifier === joystickState.touchId) {
+                handleEnd();
+                break;
+            }
+        }
+    });
+
+    window.addEventListener("touchcancel", event => {
+        if (!joystickState.active) return;
+
+        for (let i = 0; i < event.changedTouches.length; i++) {
+            const touch = event.changedTouches[i];
+            if (touch.identifier === joystickState.touchId) {
+                handleEnd();
+                break;
+            }
+        }
+    });
+
+    // Mouse Events (Para probar joystick con ratón en escritorio)
+    let isMouseDown = false;
+
+    joystickContainer.addEventListener("mousedown", event => {
+        if (event.button !== 0) return;
+        isMouseDown = true;
+        handleStart(event.clientX, event.clientY);
+    });
+
+    window.addEventListener("mousemove", event => {
+        if (isMouseDown && joystickState.active) {
+            handleMove(event.clientX, event.clientY);
+        }
+    });
+
+    window.addEventListener("mouseup", () => {
+        if (isMouseDown) {
+            isMouseDown = false;
+            handleEnd();
+        }
+    });
+}
+
+initJoystick();
 
 loginForm.addEventListener("submit", event => {
     event.preventDefault();
@@ -212,14 +381,21 @@ function getInput() {
     let dx = 0;
     let dy = 0;
 
+    // Entrada de Teclado
     if (keys.has("arrowleft") || keys.has("a")) dx -= 1;
     if (keys.has("arrowright") || keys.has("d")) dx += 1;
     if (keys.has("arrowup") || keys.has("w")) dy -= 1;
     if (keys.has("arrowdown") || keys.has("s")) dy += 1;
 
+    // Entrada de Joystick Virtual
+    if (joystickState.active) {
+        dx += joystickState.dx;
+        dy += joystickState.dy;
+    }
+
     const length = Math.hypot(dx, dy);
 
-    if (length > 0) {
+    if (length > 1) {
         dx /= length;
         dy /= length;
     }
