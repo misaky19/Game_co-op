@@ -1,8 +1,0 @@
-services:
-  - type: web
-    name: n3daxa-rpg-online
-    runtime: node
-    plan: free
-    buildCommand: npm install
-    startCommand: npm start
-    healthCheckPath: /health
