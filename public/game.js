@@ -1,14 +1,24 @@
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
+const canvasWrapper = document.getElementById("canvas-wrapper");
 
 const loginScreen = document.getElementById("login-screen");
 const gameScreen = document.getElementById("game-screen");
 const loginForm = document.getElementById("login-form");
 const playerNameInput = document.getElementById("player-name");
+const worldModeInput = document.getElementById("world-mode");
+const worldPasswordGroup = document.getElementById("world-password-group");
+const worldPasswordInput = document.getElementById("world-password");
+const clothingColorInput = document.getElementById("clothing-color");
+const skinColorInput = document.getElementById("skin-color");
+const hairColorInput = document.getElementById("hair-color");
 const connectionMessage = document.getElementById("connection-message");
 const connectionStatus = document.getElementById("connection-status");
 const playerCount = document.getElementById("player-count");
 const playerNameDisplay = document.getElementById("player-name-display");
+const healthFill = document.getElementById("health-fill");
+const healthValue = document.getElementById("health-value");
+const dangerMessage = document.getElementById("danger-message");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const chatMessages = document.getElementById("chat-messages");
@@ -16,6 +26,7 @@ const chatMessages = document.getElementById("chat-messages");
 const joystickContainer = document.getElementById("joystick-container");
 const joystickBase = document.getElementById("joystick-base");
 const joystickKnob = document.getElementById("joystick-knob");
+const fireButton = document.getElementById("fire-button");
 const toggleChatBtn = document.getElementById("toggle-chat-btn");
 const closeChatBtn = document.getElementById("close-chat-btn");
 const chatSidebar = document.getElementById("chat-sidebar");
@@ -30,6 +41,8 @@ const joystickState = {
     dy: 0
 };
 
+let mouseAim = { dx: 1, dy: 0 };
+
 let socket = null;
 let myId = null;
 let myName = "";
@@ -41,6 +54,11 @@ let map = {
 };
 
 const players = new Map();
+const enemies = new Map();
+const projectiles = new Map();
+
+let localHealth = 100;
+let localMaxHealth = 100;
 
 let localPlayer = {
     x: 600,
@@ -56,7 +74,10 @@ const REMOTE_SMOOTHING = 12;
 
 // Detección de pantalla táctil / móvil
 function initMobileDetection() {
-    const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0 || window.matchMedia('(pointer: coarse)').matches;
+    const isTouchDevice = 'ontouchstart' in window ||
+        navigator.maxTouchPoints > 0 ||
+        window.matchMedia('(pointer: coarse)').matches ||
+        window.matchMedia('(max-width: 768px)').matches;
 
     if (isTouchDevice) {
         document.body.classList.add("is-touch");
@@ -208,14 +229,95 @@ function initJoystick() {
 
 initJoystick();
 
+function sendShoot(direction) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+    socket.send(JSON.stringify({
+        type: "shoot",
+        dx: direction.dx,
+        dy: direction.dy
+    }));
+}
+
+function getNearestEnemyDirection() {
+    let nearestEnemy = null;
+    let nearestDistance = Infinity;
+
+    for (const enemy of enemies.values()) {
+        const distance = Math.hypot(
+            enemy.renderX - localPlayer.x,
+            enemy.renderY - localPlayer.y
+        );
+
+        if (distance < nearestDistance) {
+            nearestEnemy = enemy;
+            nearestDistance = distance;
+        }
+    }
+
+    if (!nearestEnemy) return null;
+
+    const dx = nearestEnemy.renderX - localPlayer.x;
+    const dy = nearestEnemy.renderY - localPlayer.y;
+    const length = Math.hypot(dx, dy);
+
+    return length > 0 ? { dx: dx / length, dy: dy / length } : null;
+}
+
+fireButton.addEventListener("pointerdown", event => {
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (document.body.classList.contains("is-touch")) {
+        const direction = getNearestEnemyDirection();
+        if (direction) sendShoot(direction);
+    }
+});
+
+canvas.addEventListener("mousedown", event => {
+    if (event.button !== 0 || document.body.classList.contains("is-touch")) return;
+
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    const targetX = (event.clientX - rect.left) * scaleX;
+    const targetY = (event.clientY - rect.top) * scaleY;
+    const dx = targetX - localPlayer.x;
+    const dy = targetY - localPlayer.y;
+    const length = Math.hypot(dx, dy);
+
+    if (length < 1) return;
+
+    mouseAim = { dx: dx / length, dy: dy / length };
+    sendShoot(mouseAim);
+});
+
+worldModeInput.addEventListener("change", () => {
+    const joiningWorld = worldModeInput.value === "join";
+    worldPasswordGroup.classList.toggle("hidden", !joiningWorld);
+    worldPasswordInput.required = joiningWorld;
+
+    if (!joiningWorld) worldPasswordInput.value = "";
+});
+
 loginForm.addEventListener("submit", event => {
     event.preventDefault();
 
     const name = playerNameInput.value.trim().slice(0, 16);
     if (!name) return;
 
+    const mode = worldModeInput.value;
+    const worldPassword = worldPasswordInput.value.trim().toUpperCase();
+    const appearance = {
+        clothing: clothingColorInput.value,
+        skin: skinColorInput.value,
+        hair: hairColorInput.value
+    };
+
+    if (mode === "join" && !worldPassword) return;
+
     myName = name;
-    connect();
+    connect(mode, worldPassword, appearance);
 });
 
 chatForm.addEventListener("submit", event => {
@@ -224,6 +326,14 @@ chatForm.addEventListener("submit", event => {
 });
 
 window.addEventListener("keydown", event => {
+    const target = event.target;
+    const isTextField = target instanceof HTMLElement && (
+        target.matches("input, textarea, select") ||
+        target.isContentEditable
+    );
+
+    if (isTextField) return;
+
     const key = event.key.toLowerCase();
 
     if ([
@@ -257,7 +367,7 @@ function getWebSocketUrl() {
     return `${protocol}//${window.location.host}`;
 }
 
-function connect() {
+function connect(mode, worldPassword, appearance) {
     connectionMessage.textContent = "Conectando...";
     connectionStatus.textContent = "Conectando...";
     connectionStatus.style.color = "#e0b66b";
@@ -269,7 +379,10 @@ function connect() {
 
         socket.send(JSON.stringify({
             type: "join",
-            name: myName
+            name: myName,
+            mode,
+            password: worldPassword,
+            appearance
         }));
     });
 
@@ -286,6 +399,8 @@ function connect() {
     });
 
     socket.addEventListener("close", () => {
+        if (gameScreen.classList.contains("hidden")) return;
+
         connectionStatus.textContent = "Desconectado";
         connectionStatus.style.color = "#ff8f8f";
         connectionMessage.textContent =
@@ -301,6 +416,12 @@ function connect() {
 function handleServerMessage(message) {
     if (message.type === "connected") return;
 
+    if (message.type === "error") {
+        connectionMessage.textContent = message.message;
+        if (socket) socket.close();
+        return;
+    }
+
     if (message.type === "welcome") {
         myId = message.id;
 
@@ -312,11 +433,21 @@ function handleServerMessage(message) {
         playerNameDisplay.textContent = `Jugador: ${myName}`;
         connectionStatus.textContent = "Conectado";
         connectionStatus.style.color = "#77df9a";
+
+        if (message.worldPassword) {
+            addChatMessage({
+                system: true,
+                text: `Tu contraseña para compartir este mundo es: ${message.worldPassword}`
+            });
+        }
+
         return;
     }
 
     if (message.type === "players") {
         updatePlayersFromServer(message.players);
+        updateEnemiesFromServer(message.enemies || []);
+        updateProjectilesFromServer(message.projectiles || []);
         return;
     }
 
@@ -349,9 +480,16 @@ function updatePlayersFromServer(serverPlayers) {
             player.direction = serverPlayer.direction;
             player.moving = serverPlayer.moving;
             player.name = serverPlayer.name;
+            player.appearance = serverPlayer.appearance;
+            player.health = serverPlayer.health;
+            player.maxHealth = serverPlayer.maxHealth;
         }
 
         if (serverPlayer.id === myId) {
+            localHealth = serverPlayer.health;
+            localMaxHealth = serverPlayer.maxHealth;
+            updateHealthDisplay();
+
             const distance = Math.hypot(
                 localPlayer.x - serverPlayer.x,
                 localPlayer.y - serverPlayer.y
@@ -375,6 +513,70 @@ function updatePlayersFromServer(serverPlayers) {
 
     playerCount.textContent =
         `${players.size} ${players.size === 1 ? "jugador" : "jugadores"}`;
+}
+
+function updateEnemiesFromServer(serverEnemies) {
+    const receivedIds = new Set();
+
+    for (const serverEnemy of serverEnemies) {
+        receivedIds.add(serverEnemy.id);
+
+        let enemy = enemies.get(serverEnemy.id);
+        if (!enemy) {
+            enemy = {
+                ...serverEnemy,
+                serverX: serverEnemy.x,
+                serverY: serverEnemy.y,
+                renderX: serverEnemy.x,
+                renderY: serverEnemy.y
+            };
+            enemies.set(serverEnemy.id, enemy);
+        } else {
+            enemy.serverX = serverEnemy.x;
+            enemy.serverY = serverEnemy.y;
+            enemy.state = serverEnemy.state;
+            enemy.health = serverEnemy.health;
+            enemy.maxHealth = serverEnemy.maxHealth;
+        }
+    }
+
+    for (const id of enemies.keys()) {
+        if (!receivedIds.has(id)) enemies.delete(id);
+    }
+}
+
+function updateProjectilesFromServer(serverProjectiles) {
+    const receivedIds = new Set();
+
+    for (const serverProjectile of serverProjectiles) {
+        receivedIds.add(serverProjectile.id);
+
+        let projectile = projectiles.get(serverProjectile.id);
+        if (!projectile) {
+            projectile = {
+                ...serverProjectile,
+                serverX: serverProjectile.x,
+                serverY: serverProjectile.y,
+                renderX: serverProjectile.x,
+                renderY: serverProjectile.y
+            };
+            projectiles.set(serverProjectile.id, projectile);
+        } else {
+            projectile.serverX = serverProjectile.x;
+            projectile.serverY = serverProjectile.y;
+        }
+    }
+
+    for (const id of projectiles.keys()) {
+        if (!receivedIds.has(id)) projectiles.delete(id);
+    }
+}
+
+function updateHealthDisplay() {
+    const healthPercent = Math.max(0, Math.min(100, localHealth / localMaxHealth * 100));
+    healthFill.style.width = `${healthPercent}%`;
+    healthValue.textContent = `${localHealth} / ${localMaxHealth}`;
+    dangerMessage.classList.toggle("hidden", localHealth > 0);
 }
 
 function getInput() {
@@ -454,12 +656,36 @@ function update(delta) {
         player.renderY +=
             (player.serverY - player.renderY) * smoothing;
     }
+
+    for (const enemy of enemies.values()) {
+        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
+        enemy.renderX += (enemy.serverX - enemy.renderX) * smoothing;
+        enemy.renderY += (enemy.serverY - enemy.renderY) * smoothing;
+    }
+
+    for (const projectile of projectiles.values()) {
+        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
+        projectile.renderX += (projectile.serverX - projectile.renderX) * smoothing;
+        projectile.renderY += (projectile.serverY - projectile.renderY) * smoothing;
+    }
 }
 
 function draw() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+    const camera = getCameraTranslation();
+    ctx.save();
+    ctx.translate(camera.x, camera.y);
+
     drawWorld();
+
+    for (const enemy of enemies.values()) {
+        drawEnemy(enemy);
+    }
+
+    for (const projectile of projectiles.values()) {
+        drawProjectile(projectile);
+    }
 
     const orderedPlayers = Array.from(players.values())
         .sort((a, b) => {
@@ -484,6 +710,78 @@ function draw() {
             });
         }
     }
+
+    ctx.restore();
+}
+
+function getCameraTranslation() {
+    if (!document.body.classList.contains("is-touch")) {
+        return { x: 0, y: 0 };
+    }
+
+    const canvasRect = canvas.getBoundingClientRect();
+    const wrapperRect = canvasWrapper.getBoundingClientRect();
+    const scale = canvasRect.height / canvas.height;
+    const visibleWorldWidth = scale > 0
+        ? wrapperRect.width / scale
+        : canvas.width;
+    const visibleWorldHeight = canvas.height;
+
+    const minCameraX = Math.min(visibleWorldWidth / 2, map.width / 2);
+    const maxCameraX = Math.max(map.width - visibleWorldWidth / 2, map.width / 2);
+    const minCameraY = Math.min(visibleWorldHeight / 2, map.height / 2);
+    const maxCameraY = Math.max(map.height - visibleWorldHeight / 2, map.height / 2);
+
+    const cameraX = Math.max(minCameraX, Math.min(maxCameraX, localPlayer.x));
+    const cameraY = Math.max(minCameraY, Math.min(maxCameraY, localPlayer.y));
+
+    return {
+        x: canvas.width / 2 - cameraX,
+        y: canvas.height / 2 - cameraY
+    };
+}
+
+function drawEnemy(enemy) {
+    const x = enemy.renderX;
+    const y = enemy.renderY;
+
+    ctx.fillStyle = "rgba(0, 0, 0, 0.25)";
+    ctx.beginPath();
+    ctx.ellipse(x, y + 13, 15, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = enemy.state === "chase" ? "#ff536b" : "#b23a48";
+    ctx.beginPath();
+    ctx.arc(x, y, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#ffccd2";
+    ctx.beginPath();
+    ctx.arc(x - 5, y - 3, 3, 0, Math.PI * 2);
+    ctx.arc(x + 5, y - 3, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#401822";
+    ctx.fillRect(x - 7, y + 4, 14, 3);
+
+    const healthText = `${enemy.health} / ${enemy.maxHealth}`;
+    ctx.font = "bold 11px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+    ctx.fillRect(x - 25, y - 31, 50, 14);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(healthText, x, y - 21);
+}
+
+function drawProjectile(projectile) {
+    ctx.fillStyle = "#f8d66d";
+    ctx.beginPath();
+    ctx.arc(projectile.renderX, projectile.renderY, 5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = "rgba(255, 238, 158, 0.55)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
 }
 
 function drawWorld() {
@@ -572,26 +870,19 @@ function drawPlayer(player) {
     ctx.ellipse(x, y + 15, 16, 7, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle =
-        player.id === myId ? "#536dfe" : "#e05a6f";
+    ctx.fillStyle = player.appearance?.clothing || "#536dfe";
 
     ctx.fillRect(x - 11, y - 6, 22, 25);
 
-    ctx.fillStyle = "#e5b58c";
+    ctx.fillStyle = player.appearance?.skin || "#e5b58c";
     ctx.beginPath();
     ctx.arc(x, y - 18, 10, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = "#3b2d27";
+    ctx.fillStyle = player.appearance?.hair || "#3b2d27";
     ctx.beginPath();
     ctx.arc(x, y - 22, 10, Math.PI, Math.PI * 2);
     ctx.fill();
-
-    if (player.id === myId) {
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x - 15, y - 35, 30, 52);
-    }
 
     ctx.font = "bold 13px system-ui";
     ctx.textAlign = "center";

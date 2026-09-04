@@ -18,6 +18,50 @@
             <label for="player-name">Nombre</label>
             <input id="player-name" type="text" maxlength="16"
                    autocomplete="off" placeholder="Ej. Elia" required>
+
+            <label for="world-mode">Mundo</label>
+            <select id="world-mode">
+                <option value="create">Crear un mundo nuevo</option>
+                <option value="join">Unirme a un mundo existente</option>
+            </select>
+
+            <div id="world-password-group" class="hidden">
+                <label for="world-password">Contraseña del mundo</label>
+                <input id="world-password" type="text" maxlength="6"
+                       autocomplete="off" placeholder="Ej. 4F8K2M"
+                       pattern="[A-Za-z0-9]{6}">
+            </div>
+
+            <fieldset class="customization-options">
+                <legend>Aspecto del personaje</legend>
+
+                <label for="clothing-color">Color de ropa</label>
+                <select id="clothing-color">
+                    <option value="#536dfe">Azul</option>
+                    <option value="#e05a6f">Rojo</option>
+                    <option value="#42b883">Verde</option>
+                    <option value="#e0a458">Dorado</option>
+                    <option value="#b86bce">Violeta</option>
+                </select>
+
+                <label for="skin-color">Color de piel</label>
+                <select id="skin-color">
+                    <option value="#e5b58c">Claro</option>
+                    <option value="#c9855b">Medio</option>
+                    <option value="#8f573f">Oscuro</option>
+                    <option value="#f0c7a4">Rosado</option>
+                </select>
+
+                <label for="hair-color">Color de cabello</label>
+                <select id="hair-color">
+                    <option value="#3b2d27">Castaño</option>
+                    <option value="#171717">Negro</option>
+                    <option value="#d6a33d">Rubio</option>
+                    <option value="#a94b3c">Rojo</option>
+                    <option value="#d9d9d9">Plateado</option>
+                </select>
+            </fieldset>
+
             <button type="submit">Entrar al mundo</button>
         </form>
 
@@ -41,6 +85,14 @@
         <div class="game-layout">
             <div id="canvas-wrapper" class="canvas-wrapper">
                 <canvas id="game" width="1200" height="800"></canvas>
+                <div class="health-display" aria-label="Vida del jugador">
+                    <span>Vida</span>
+                    <div class="health-bar">
+                        <div id="health-fill" class="health-fill"></div>
+                    </div>
+                    <strong id="health-value">100 / 100</strong>
+                </div>
+                <div id="danger-message" class="danger-message hidden">Has caído. Volviendo al mundo...</div>
                 
                 <!-- Joystick Táctil para Móviles -->
                 <div id="joystick-container" class="joystick-container">
@@ -48,6 +100,8 @@
                         <div id="joystick-knob" class="joystick-knob"></div>
                     </div>
                 </div>
+
+                <button id="fire-button" class="fire-button" type="button" aria-label="Disparar">●</button>
             </div>
 
             <aside id="chat-sidebar" class="chat">

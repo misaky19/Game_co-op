@@ -24,7 +24,7 @@ body {
     flex-direction: column;
 }
 
-button, input {
+button, input, select {
     font: inherit;
 }
 
@@ -90,8 +90,37 @@ input {
     color: white;
 }
 
+select {
+    width: 100%;
+    padding: 13px 14px;
+    border: 1px solid #343c4c;
+    border-radius: 10px;
+    outline: none;
+    background: #0f131b;
+    color: white;
+}
+
+select:focus {
+    border-color: #728cff;
+}
+
 input:focus {
     border-color: #728cff;
+}
+
+.customization-options {
+    display: grid;
+    gap: 10px;
+    margin: 8px 0 4px;
+    padding: 14px;
+    border: 1px solid #343c4c;
+    border-radius: 10px;
+}
+
+.customization-options legend {
+    padding: 0 6px;
+    color: #cbd2df;
+    font-size: 14px;
 }
 
 button {
@@ -153,6 +182,53 @@ button:active {
     display: flex;
     align-items: center;
     gap: 12px;
+}
+
+.health-display {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border: 1px solid rgba(42, 49, 64, 0.9);
+    border-radius: 8px;
+    background: rgba(16, 19, 26, 0.82);
+    color: #d9e0ed;
+    font-size: 12px;
+    pointer-events: none;
+}
+
+.health-bar {
+    width: 110px;
+    height: 10px;
+    overflow: hidden;
+    border-radius: 5px;
+    background: #3a202a;
+}
+
+.health-fill {
+    width: 100%;
+    height: 100%;
+    background: #e95f72;
+    transition: width 0.15s ease, background 0.15s ease;
+}
+
+.danger-message {
+    position: absolute;
+    top: 18px;
+    left: 50%;
+    z-index: 10;
+    transform: translateX(-50%);
+    padding: 8px 12px;
+    border: 1px solid rgba(255, 143, 143, 0.45);
+    border-radius: 8px;
+    background: rgba(62, 21, 31, 0.9);
+    color: #ffd7dc;
+    font-size: 13px;
+    white-space: nowrap;
 }
 
 .controls {
@@ -243,8 +319,33 @@ canvas {
     display: none;
 }
 
+.fire-button {
+    position: absolute;
+    right: clamp(12px, 4vw, 28px);
+    bottom: clamp(12px, 4vh, 28px);
+    z-index: 21;
+    display: none;
+    width: clamp(62px, 16vw, 78px);
+    height: clamp(62px, 16vw, 78px);
+    padding: 0;
+    border: 2px solid #ffd9a0;
+    border-radius: 50%;
+    background: #c75a45;
+    color: #fff1d6;
+    font-size: 18px;
+    line-height: 1;
+    box-shadow: 0 5px 18px rgba(0, 0, 0, 0.35);
+    touch-action: manipulation;
+    pointer-events: auto;
+}
+
 body.is-touch .joystick-container,
 body.force-joystick .joystick-container {
+    display: block;
+}
+
+body.is-touch .fire-button,
+body.force-joystick .fire-button {
     display: block;
 }
 
@@ -374,13 +475,51 @@ body.force-joystick .joystick-container {
 }
 
 @media (max-width: 768px) {
+    html, body {
+        height: 100dvh;
+        overflow: hidden;
+    }
+
     .game-shell {
-        padding: 4px;
+        height: 100dvh;
+        min-height: 0;
+        min-width: 0;
+        padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
     }
 
     .panel {
         padding: 24px 18px;
         border-radius: 14px;
+    }
+
+    .game-screen {
+        height: 100%;
+        min-height: 0;
+        min-width: 0;
+    }
+
+    .topbar,
+    .controls,
+    .game-layout,
+    .canvas-wrapper {
+        min-width: 0;
+    }
+
+    .topbar-left,
+    .topbar-right {
+        min-width: 0;
+        gap: 6px;
+    }
+
+    .health-bar {
+        width: 62px;
+    }
+
+    .health-display {
+        top: 10px;
+        right: 10px;
+        gap: 4px;
+        white-space: nowrap;
     }
 
     .topbar, .controls {
@@ -406,12 +545,25 @@ body.force-joystick .joystick-container {
         display: flex;
         flex-direction: column;
         position: relative;
+        flex: 1;
+        min-height: 0;
     }
 
     .canvas-wrapper {
-        aspect-ratio: 1200 / 800;
+        flex: 1;
+        min-height: 0;
         width: 100%;
-        max-height: calc(100vh - 110px);
+        max-height: none;
+        aspect-ratio: auto;
+    }
+
+    canvas {
+        flex: 0 0 auto;
+        width: auto;
+        height: 100%;
+        max-width: none;
+        max-height: none;
+        object-fit: initial;
     }
 
     /* Chat flotante/colapsable en Móviles */
@@ -445,6 +597,11 @@ body.force-joystick .joystick-container {
         left: 16px;
         width: 110px;
         height: 110px;
+    }
+
+    .fire-button {
+        right: clamp(12px, 4vw, 22px);
+        bottom: clamp(12px, 4vh, 22px);
     }
 
     .joystick-knob {
