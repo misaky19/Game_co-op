@@ -22,6 +22,7 @@ const dangerMessage = document.getElementById("danger-message");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const chatMessages = document.getElementById("chat-messages");
+const worldPasswordDisplay = document.getElementById("world-password-display");
 
 const joystickContainer = document.getElementById("joystick-container");
 const joystickBase = document.getElementById("joystick-base");
@@ -435,10 +436,8 @@ function handleServerMessage(message) {
         connectionStatus.style.color = "#77df9a";
 
         if (message.worldPassword) {
-            addChatMessage({
-                system: true,
-                text: `Tu contraseña para compartir este mundo es: ${message.worldPassword}`
-            });
+            worldPasswordDisplay.textContent = `${message.worldPassword}`;
+            worldPasswordDisplay.classList.remove("hidden");
         }
 
         return;
