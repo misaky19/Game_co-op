@@ -1,0 +1,23 @@
+{
+    "id": "bosque",
+    "name": "Bosque magico",
+    "width": 600,
+    "height": 800,
+    "spawn": { "x": 100, "y": 400 },
+    "walls": [
+        { "x": 180, "y": 160, "w": 260, "h": 36 }
+    ],
+    "enemies": [
+        { "type": "wanderer", "x": 260, "y": 250, "patrolRadius": 105 }
+    ],
+    "exits": [
+        { "x": 180, "y": 350, "w": 20, "h": 100, "targetMap": "pradera", "targetEntry": "este" }
+    ],
+    "entries": {
+        "oeste": { "x": 40, "y": 400 }
+    },
+    "visuals": {
+        "tileset": "/assets/tilesets/ruinas.png",
+        "background": "#625b52"
+    }
+}

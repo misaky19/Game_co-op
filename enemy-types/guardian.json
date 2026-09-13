@@ -1,0 +1,17 @@
+{
+    "id":  "guardian",
+    "name":  "Guardian",
+    "health":  10,
+    "damage":  12,
+    "radius":  14,
+    "speed":  62,
+    "chaseSpeed":  92,
+    "aggroRadius":  170,
+    "leashRadius":  260,
+    "patrolRadius":  105,
+    "attackCooldownMs":  850,
+    "respawnDelayMs":  60000,
+    "ai":  "patrol-chase",
+    "color":  "#b23a48",
+    "shape":  "guardian"
+}

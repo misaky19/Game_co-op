@@ -1,0 +1,17 @@
+{
+    "id":  "wanderer",
+    "name":  "Errante",
+    "health":  6,
+    "damage":  8,
+    "radius":  13,
+    "speed":  78,
+    "chaseSpeed":  0,
+    "aggroRadius":  0,
+    "leashRadius":  180,
+    "patrolRadius":  130,
+    "attackCooldownMs":  1000,
+    "respawnDelayMs":  60000,
+    "ai":  "patrol-only",
+    "color":  "#4b8f70",
+    "shape":  "wanderer"
+}

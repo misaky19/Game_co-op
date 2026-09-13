@@ -1,0 +1,31 @@
+{
+    "id": "camara_jefe",
+    "name": "Camara del jefe",
+    "width": 1200,
+    "height": 800,
+    "spawn": { "x": 110, "y": 400 },
+    "walls": [
+        { "x": 0, "y": 0, "w": 1200, "h": 36 },
+        { "x": 0, "y": 764, "w": 1200, "h": 36 },
+        { "x": 0, "y": 0, "w": 36, "h": 310 },
+        { "x": 0, "y": 490, "w": 36, "h": 310 },
+        { "x": 1164, "y": 0, "w": 36, "h": 800 },
+        { "x": 235, "y": 150, "w": 90, "h": 90 },
+        { "x": 235, "y": 560, "w": 90, "h": 90 },
+        { "x": 875, "y": 150, "w": 90, "h": 90 },
+        { "x": 875, "y": 560, "w": 90, "h": 90 }
+    ],
+    "enemies": [
+        { "type": "jefe_ruinas", "x": 780, "y": 400, "patrolRadius": 145 }
+    ],
+    "exits": [
+        { "x": 0, "y": 350, "w": 36, "h": 100, "targetMap": "ruinas_este", "targetEntry": "este" }
+    ],
+    "entries": {
+        "oeste": { "x": 80, "y": 400 }
+    },
+    "visuals": {
+        "tileset": "/assets/tilesets/ruinas.png",
+        "background": "#3f3240"
+    }
+}

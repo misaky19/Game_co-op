@@ -7,6 +7,7 @@ const gameScreen = document.getElementById("game-screen");
 const loginForm = document.getElementById("login-form");
 const playerNameInput = document.getElementById("player-name");
 const worldModeInput = document.getElementById("world-mode");
+const mapSelect = document.getElementById("map-select");
 const worldPasswordGroup = document.getElementById("world-password-group");
 const worldPasswordInput = document.getElementById("world-password");
 const clothingColorInput = document.getElementById("clothing-color");
@@ -18,7 +19,15 @@ const playerCount = document.getElementById("player-count");
 const playerNameDisplay = document.getElementById("player-name-display");
 const healthFill = document.getElementById("health-fill");
 const healthValue = document.getElementById("health-value");
+const levelValue = document.getElementById("level-value");
+const combatStats = document.getElementById("combat-stats");
+const xpFill = document.getElementById("xp-fill");
+const xpValue = document.getElementById("xp-value");
+const killsValue = document.getElementById("kills-value");
 const dangerMessage = document.getElementById("danger-message");
+const levelUpPanel = document.getElementById("level-up-panel");
+const levelUpMessage = document.getElementById("level-up-message");
+const levelUpButtons = document.querySelectorAll("[data-reward]");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const chatMessages = document.getElementById("chat-messages");
@@ -60,6 +69,15 @@ const projectiles = new Map();
 
 let localHealth = 100;
 let localMaxHealth = 100;
+let localProgression = {
+    level: 1,
+    xp: 0,
+    xpToNext: 30,
+    kills: 0,
+    damage: 2,
+    projectileCount: 1,
+    pendingLevelUps: 0
+};
 
 let localPlayer = {
     x: 600,
@@ -72,6 +90,31 @@ let lastInputSent = 0;
 
 const INPUT_INTERVAL = 50;
 const REMOTE_SMOOTHING = 12;
+
+async function loadMapOptions() {
+    try {
+        const response = await fetch("/maps");
+        if (!response.ok) throw new Error("No se pudieron cargar los mapas");
+
+        const maps = await response.json();
+        mapSelect.replaceChildren();
+
+        for (const mapOption of maps) {
+            const option = document.createElement("option");
+            option.value = mapOption.id;
+            option.textContent = mapOption.name;
+            mapSelect.appendChild(option);
+        }
+    } catch {
+        mapSelect.replaceChildren();
+        const option = document.createElement("option");
+        option.value = "pradera";
+        option.textContent = "Mapa principal";
+        mapSelect.appendChild(option);
+    }
+}
+
+loadMapOptions();
 
 // Detección de pantalla táctil / móvil
 function initMobileDetection() {
@@ -101,6 +144,12 @@ if (toggleChatBtn) {
 if (closeChatBtn) {
     closeChatBtn.addEventListener("click", () => {
         chatSidebar.classList.remove("open");
+    });
+}
+
+for (const button of levelUpButtons) {
+    button.addEventListener("click", () => {
+        sendLevelChoice(button.dataset.reward);
     });
 }
 
@@ -240,6 +289,15 @@ function sendShoot(direction) {
     }));
 }
 
+function sendLevelChoice(reward) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !reward) return;
+
+    socket.send(JSON.stringify({
+        type: "level_choice",
+        reward
+    }));
+}
+
 function getNearestEnemyDirection() {
     let nearestEnemy = null;
     let nearestDistance = Infinity;
@@ -308,6 +366,7 @@ loginForm.addEventListener("submit", event => {
     if (!name) return;
 
     const mode = worldModeInput.value;
+    const mapId = mapSelect.value;
     const worldPassword = worldPasswordInput.value.trim().toUpperCase();
     const appearance = {
         clothing: clothingColorInput.value,
@@ -318,7 +377,7 @@ loginForm.addEventListener("submit", event => {
     if (mode === "join" && !worldPassword) return;
 
     myName = name;
-    connect(mode, worldPassword, appearance);
+    connect(mode, worldPassword, appearance, mapId);
 });
 
 chatForm.addEventListener("submit", event => {
@@ -368,7 +427,7 @@ function getWebSocketUrl() {
     return `${protocol}//${window.location.host}`;
 }
 
-function connect(mode, worldPassword, appearance) {
+function connect(mode, worldPassword, appearance, mapId) {
     connectionMessage.textContent = "Conectando...";
     connectionStatus.textContent = "Conectando...";
     connectionStatus.style.color = "#e0b66b";
@@ -383,7 +442,8 @@ function connect(mode, worldPassword, appearance) {
             name: myName,
             mode,
             password: worldPassword,
-            appearance
+            appearance,
+            mapId
         }));
     });
 
@@ -426,7 +486,7 @@ function handleServerMessage(message) {
     if (message.type === "welcome") {
         myId = message.id;
 
-        if (message.map) map = message.map;
+        setCurrentMap(message.map);
 
         loginScreen.classList.add("hidden");
         gameScreen.classList.remove("hidden");
@@ -443,6 +503,14 @@ function handleServerMessage(message) {
         return;
     }
 
+    if (message.type === "scene") {
+        setCurrentMap(message.map);
+        players.clear();
+        enemies.clear();
+        projectiles.clear();
+        return;
+    }
+
     if (message.type === "players") {
         updatePlayersFromServer(message.players);
         updateEnemiesFromServer(message.enemies || []);
@@ -450,9 +518,39 @@ function handleServerMessage(message) {
         return;
     }
 
+    if (message.type === "level_up") {
+        localProgression.level = message.level || localProgression.level;
+        localProgression.pendingLevelUps = message.pendingLevelUps || localProgression.pendingLevelUps;
+        updateProgressionDisplay();
+        return;
+    }
+
+    if (message.type === "reward_applied") {
+        if (message.player) updateLocalProgression(message.player);
+        return;
+    }
+
+    if (message.type === "progress_reset") {
+        if (message.player) {
+            localHealth = message.player.health;
+            localMaxHealth = message.player.maxHealth;
+            updateHealthDisplay();
+            updateLocalProgression(message.player);
+        }
+        return;
+    }
+
     if (message.type === "chat") {
         addChatMessage(message.message);
     }
+}
+
+function setCurrentMap(nextMap) {
+    if (!nextMap) return;
+
+    map = nextMap;
+    canvas.width = map.width;
+    canvas.height = map.height;
 }
 
 function updatePlayersFromServer(serverPlayers) {
@@ -482,12 +580,20 @@ function updatePlayersFromServer(serverPlayers) {
             player.appearance = serverPlayer.appearance;
             player.health = serverPlayer.health;
             player.maxHealth = serverPlayer.maxHealth;
+            player.level = serverPlayer.level;
+            player.xp = serverPlayer.xp;
+            player.xpToNext = serverPlayer.xpToNext;
+            player.kills = serverPlayer.kills;
+            player.damage = serverPlayer.damage;
+            player.projectileCount = serverPlayer.projectileCount;
+            player.pendingLevelUps = serverPlayer.pendingLevelUps;
         }
 
         if (serverPlayer.id === myId) {
             localHealth = serverPlayer.health;
             localMaxHealth = serverPlayer.maxHealth;
             updateHealthDisplay();
+            updateLocalProgression(serverPlayer);
 
             const distance = Math.hypot(
                 localPlayer.x - serverPlayer.x,
@@ -536,6 +642,12 @@ function updateEnemiesFromServer(serverEnemies) {
             enemy.state = serverEnemy.state;
             enemy.health = serverEnemy.health;
             enemy.maxHealth = serverEnemy.maxHealth;
+            enemy.type = serverEnemy.type;
+            enemy.ai = serverEnemy.ai;
+            enemy.name = serverEnemy.name;
+            enemy.radius = serverEnemy.radius;
+            enemy.color = serverEnemy.color;
+            enemy.shape = serverEnemy.shape;
         }
     }
 
@@ -576,6 +688,39 @@ function updateHealthDisplay() {
     healthFill.style.width = `${healthPercent}%`;
     healthValue.textContent = `${localHealth} / ${localMaxHealth}`;
     dangerMessage.classList.toggle("hidden", localHealth > 0);
+}
+
+function updateLocalProgression(player) {
+    localProgression = {
+        level: player.level ?? localProgression.level,
+        xp: player.xp ?? localProgression.xp,
+        xpToNext: player.xpToNext ?? localProgression.xpToNext,
+        kills: player.kills ?? localProgression.kills,
+        damage: player.damage ?? localProgression.damage,
+        projectileCount: player.projectileCount ?? localProgression.projectileCount,
+        pendingLevelUps: player.pendingLevelUps ?? localProgression.pendingLevelUps
+    };
+
+    updateProgressionDisplay();
+}
+
+function updateProgressionDisplay() {
+    const xpToNext = Math.max(1, localProgression.xpToNext);
+    const xpPercent = Math.max(0, Math.min(100, localProgression.xp / xpToNext * 100));
+    const pending = localProgression.pendingLevelUps;
+
+    levelValue.textContent = `Nivel ${localProgression.level}`;
+    combatStats.textContent = `Ataque ${localProgression.damage} | Bolas ${localProgression.projectileCount}`;
+    xpFill.style.width = `${xpPercent}%`;
+    xpValue.textContent = `XP ${localProgression.xp} / ${xpToNext}`;
+    killsValue.textContent = `${localProgression.kills} ${localProgression.kills === 1 ? "baja" : "bajas"}`;
+    levelUpPanel.classList.toggle("hidden", pending <= 0);
+
+    if (pending > 0) {
+        levelUpMessage.textContent = pending === 1
+            ? "Elige una recompensa."
+            : `Elige una recompensa. Quedan ${pending}.`;
+    }
 }
 
 function getInput() {
@@ -743,35 +888,102 @@ function getCameraTranslation() {
 function drawEnemy(enemy) {
     const x = enemy.renderX;
     const y = enemy.renderY;
+    const radius = enemy.radius || 14;
+    const color = enemy.state === "chase" ? "#ff536b" : enemy.color || "#b23a48";
 
     ctx.fillStyle = "rgba(0, 0, 0, 0.25)";
     ctx.beginPath();
-    ctx.ellipse(x, y + 13, 15, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, y + radius - 1, radius + 1, Math.max(5, radius * 0.42), 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = enemy.state === "chase" ? "#ff536b" : "#b23a48";
-    ctx.beginPath();
-    ctx.arc(x, y, 14, 0, Math.PI * 2);
-    ctx.fill();
+    if (enemy.shape === "boss") {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
 
-    ctx.fillStyle = "#ffccd2";
-    ctx.beginPath();
-    ctx.arc(x - 5, y - 3, 3, 0, Math.PI * 2);
-    ctx.arc(x + 5, y - 3, 3, 0, Math.PI * 2);
-    ctx.fill();
+        ctx.fillStyle = "#2a1022";
+        ctx.beginPath();
+        ctx.arc(x - radius * 0.38, y - radius * 0.18, radius * 0.16, 0, Math.PI * 2);
+        ctx.arc(x + radius * 0.38, y - radius * 0.18, radius * 0.16, 0, Math.PI * 2);
+        ctx.fill();
 
-    ctx.fillStyle = "#401822";
-    ctx.fillRect(x - 7, y + 4, 14, 3);
+        ctx.strokeStyle = "#ffd36d";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.arc(x, y, radius + 6, 0.15, Math.PI * 1.85);
+        ctx.stroke();
+
+        ctx.fillStyle = "#ffd36d";
+        ctx.beginPath();
+        ctx.moveTo(x - radius * 0.55, y - radius * 0.9);
+        ctx.lineTo(x - radius * 0.18, y - radius * 1.45);
+        ctx.lineTo(x + radius * 0.04, y - radius * 0.82);
+        ctx.lineTo(x + radius * 0.32, y - radius * 1.5);
+        ctx.lineTo(x + radius * 0.62, y - radius * 0.9);
+        ctx.closePath();
+        ctx.fill();
+    } else if (enemy.shape === "sentinel") {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(x, y - radius - 3);
+        ctx.lineTo(x + radius + 4, y + radius - 2);
+        ctx.lineTo(x - radius - 4, y + radius - 2);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = "#d9d2ff";
+        ctx.beginPath();
+        ctx.arc(x, y - 1, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = "#382f5a";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(x - 8, y + 8);
+        ctx.lineTo(x + 8, y + 8);
+        ctx.stroke();
+    } else if (enemy.shape === "wanderer") {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.ellipse(x, y, radius * 0.85, radius * 1.12, -0.25, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#d9fff0";
+        ctx.beginPath();
+        ctx.arc(x - 4, y - 4, 2.7, 0, Math.PI * 2);
+        ctx.arc(x + 5, y - 2, 2.7, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = "#1c4d3a";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(x + 1, y + 5, 5, 0.15, Math.PI - 0.15);
+        ctx.stroke();
+    } else {
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#ffccd2";
+        ctx.beginPath();
+        ctx.arc(x - 5, y - 3, 3, 0, Math.PI * 2);
+        ctx.arc(x + 5, y - 3, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#401822";
+        ctx.fillRect(x - 7, y + 4, 14, 3);
+    }
 
     const healthText = `${enemy.health} / ${enemy.maxHealth}`;
     ctx.font = "bold 11px system-ui";
     ctx.textAlign = "center";
     ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
-    ctx.fillRect(x - 25, y - 31, 50, 14);
+    ctx.fillRect(x - 25, y - radius - 18, 50, 14);
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(healthText, x, y - 21);
+    ctx.fillText(healthText, x, y - radius - 8);
 }
-
 function drawProjectile(projectile) {
     ctx.fillStyle = "#f8d66d";
     ctx.beginPath();
@@ -784,10 +996,10 @@ function drawProjectile(projectile) {
 }
 
 function drawWorld() {
-    ctx.fillStyle = "#5d9650";
+    ctx.fillStyle = map.visuals?.background || "#5d9650";
     ctx.fillRect(0, 0, map.width, map.height);
 
-    ctx.fillStyle = "#659c57";
+    ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
 
     for (let y = 0; y < map.height; y += 32) {
         for (let x = 0; x < map.width; x += 32) {
@@ -797,34 +1009,12 @@ function drawWorld() {
         }
     }
 
-    ctx.fillStyle = "#c4a36f";
-    ctx.fillRect(0, 370, map.width, 60);
-    ctx.fillRect(570, 0, 60, map.height);
-
-    ctx.fillStyle = "#d0b37f";
-    ctx.beginPath();
-    ctx.arc(600, 400, 110, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = "#778da6";
-    ctx.beginPath();
-    ctx.arc(600, 400, 30, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = "#a9d6df";
-    ctx.beginPath();
-    ctx.arc(600, 400, 21, 0, Math.PI * 2);
-    ctx.fill();
-
     for (const wall of map.walls) drawWall(wall);
 
-    const trees = [
-        [70,70], [400,100], [800,80], [1140,70],
-        [70,350], [1130,350], [70,730], [400,730],
-        [800,730], [1140,730]
-    ];
-
-    for (const [x, y] of trees) drawTree(x, y);
+    for (const exit of map.exits || []) {
+        ctx.fillStyle = "rgba(116, 223, 154, 0.55)";
+        ctx.fillRect(exit.x, exit.y, exit.w, exit.h);
+    }
 }
 
 function drawWall(wall) {

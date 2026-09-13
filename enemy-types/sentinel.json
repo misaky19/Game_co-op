@@ -1,0 +1,17 @@
+{
+    "id":  "sentinel",
+    "name":  "Centinela",
+    "health":  18,
+    "damage":  18,
+    "radius":  16,
+    "speed":  0,
+    "chaseSpeed":  0,
+    "aggroRadius":  120,
+    "leashRadius":  120,
+    "patrolRadius":  0,
+    "attackCooldownMs":  1200,
+    "respawnDelayMs":  60000,
+    "ai":  "stationary",
+    "color":  "#7d65b5",
+    "shape":  "sentinel"
+}

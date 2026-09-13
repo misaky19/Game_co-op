@@ -25,6 +25,11 @@
                 <option value="join">Unirme a un mundo existente</option>
             </select>
 
+            <label for="map-select">Mapa inicial</label>
+            <select id="map-select" required>
+                <option value="">Cargando mapas...</option>
+            </select>
+
             <div id="world-password-group" class="hidden">
                 <label for="world-password">Contraseña del mundo</label>
                 <input id="world-password" type="text" maxlength="6"
@@ -92,9 +97,32 @@
                     </div>
                     <strong id="health-value">100 / 100</strong>
                 </div>
+                <div class="progression-display" aria-label="Progreso del jugador">
+                    <div class="progression-row">
+                        <strong id="level-value">Nivel 1</strong>
+                        <span id="combat-stats">Ataque 2 | Bolas 1</span>
+                    </div>
+                    <div class="xp-bar">
+                        <div id="xp-fill" class="xp-fill"></div>
+                    </div>
+                    <div class="progression-row">
+                        <span id="xp-value">XP 0 / 30</span>
+                        <span id="kills-value">0 bajas</span>
+                    </div>
+                </div>
                 <div id="danger-message" class="danger-message hidden">Has caído. Volviendo al mundo...</div>
                 
                 <!-- Joystick Táctil para Móviles -->
+                <div id="level-up-panel" class="level-up-panel hidden" role="dialog" aria-modal="true" aria-labelledby="level-up-title">
+                    <h2 id="level-up-title">Subiste de nivel</h2>
+                    <p id="level-up-message">Elige una recompensa.</p>
+                    <div class="level-up-options">
+                        <button type="button" data-reward="health">+20 vida</button>
+                        <button type="button" data-reward="attack">+1 ataque</button>
+                        <button type="button" data-reward="projectiles">+1 bola</button>
+                    </div>
+                </div>
+
                 <div id="joystick-container" class="joystick-container">
                     <div id="joystick-base" class="joystick-base">
                         <div id="joystick-knob" class="joystick-knob"></div>
