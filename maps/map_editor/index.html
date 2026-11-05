@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Editor de Mapas RPG</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <!-- Sidebar Izquierdo: Tileset y Configuración -->
+    <div class="sidebar left-sidebar">
+        <h2>Tilesets</h2>
+        <div class="control-group">
+            <label>Cargar Tileset</label>
+            <input type="file" id="tilesetInput" accept="image/*">
+        </div>
+
+        <!-- Lista de tilesets cargados -->
+        <div id="tilesetsList" class="tilesets-list"></div>
+
+        <div class="control-group">
+            <label>Tamaño Tile:</label>
+            <input type="number" id="tileSize" value="32" min="8" max="128"> px
+        </div>
+
+        <div class="control-group map-info-group">
+            <h3>Información del mapa</h3>
+            <label for="mapId">ID del mapa</label>
+            <input type="text" id="mapId" value="mi_mapa" maxlength="48">
+            <label for="mapName">Nombre</label>
+            <input type="text" id="mapName" value="Mi mapa" maxlength="80">
+            <label for="mapDescription">Descripción</label>
+            <textarea id="mapDescription" rows="3" placeholder="Descripción del mapa"></textarea>
+            <label for="mapDifficulty">Dificultad</label>
+            <input type="text" id="mapDifficulty" value="Media" maxlength="40">
+            <label for="mapType">Tipo</label>
+            <input type="text" id="mapType" value="Aventura" maxlength="40">
+            <label for="mapStartingZone">Zona inicial</label>
+            <input type="text" id="mapStartingZone" value="Punto de llegada" maxlength="80">
+            <label for="mapBackground">Color de fondo</label>
+            <input type="color" id="mapBackground" value="#5d9650">
+        </div>
+
+        <div class="control-group">
+            <label>Zoom Previsualizador:</label>
+            <input type="range" id="paletteZoomSlider" min="0.5" max="4" step="0.25" value="1">
+            <span id="paletteZoomValue">1x</span>
+        </div>
+
+        <div class="palette-container">
+            <canvas id="paletteCanvas"></canvas>
+        </div>
+        <div class="status-box">
+            Selección: <span id="selectionStatus">Nada</span>
+        </div>
+    </div>
+
+    <!-- Área Principal: Mapa -->
+    <div class="main-content">
+        <div class="toolbar">
+            <div class="tool-group">
+                <button id="toolBrush" class="tool-btn active">Pincel</button>
+                <button id="toolEraser" class="tool-btn">Borrador</button>
+                <button id="toolFill" class="tool-btn">Relleno</button>
+            </div>
+            <div class="tool-group">
+                <label>Zoom Mapa:</label>
+                <input type="range" id="zoomSlider" min="0.5" max="3" step="0.1" value="1">
+            </div>
+            <div class="tool-group">
+                <label style="color:red; font-weight:bold;">
+                    <input type="checkbox" id="collisionToggle"> Pintar Colisiones
+                </label>
+            </div>
+            <div class="tool-group">
+                <label style="color:#00ff00; font-weight:bold;">
+                    <input type="checkbox" id="entityToggle"> Modo Entidades
+                </label>
+            </div>
+            <div class="tool-group">
+                Mapa: <input type="number" id="mapWidth" value="50" style="width:50px"> x
+                <input type="number" id="mapHeight" value="50" style="width:50px">
+                <button id="resizeMapBtn">Ajustar</button>
+            </div>
+        </div>
+
+        <div class="canvas-wrapper">
+            <canvas id="mapCanvas"></canvas>
+        </div>
+    </div>
+
+    <!-- Sidebar Derecho: Capas, Animaciones y Exportación -->
+    <div class="sidebar right-sidebar">
+        <h2>Capas</h2>
+        <div class="layers-controls">
+            <button id="addLayerBtn">+ Nueva Capa</button>
+            <button id="deleteLayerBtn" class="danger">- Borrar</button>
+        </div>
+        <div id="layersList" class="layers-list"></div>
+
+        <h2>Animaciones</h2>
+        <div class="animation-controls">
+            <button id="newAnimBtn">+ Nueva Animación</button>
+        </div>
+        <div id="animationsList" class="animations-list"></div>
+
+        <div class="export-section">
+            <h2>Exportar</h2>
+            <button id="exportJsonBtn" class="primary big-btn">Descargar mapa .js</button>
+            <button id="loadJsonBtn" class="secondary big-btn">Cargar Mapa</button>
+            <input type="file" id="jsonInput" accept=".js,.json" style="display:none">
+        </div>
+    </div>
+
+
+    <!-- Modal de Edición de Animaciones -->
+    <div id="animationModal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="animModalTitle">Editar Animación</h3>
+                <button id="closeAnimModal" class="close-btn">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="anim-config">
+                    <label>Nombre: <input type="text" id="animName"></label>
+                    <label>Frame Rate (ms): <input type="number" id="animFrameRate" value="200" min="50"
+                            max="2000"></label>
+                </div>
+                <div class="anim-frames-section">
+                    <h4>Frames (Click en tileset para agregar)</h4>
+                    <div id="framesList" class="frames-list"></div>
+                </div>
+                <div class="anim-preview-section">
+                    <h4>Preview</h4>
+                    <canvas id="animPreviewCanvas" width="64" height="64"></canvas>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button id="saveAnimBtn" class="primary">Guardar</button>
+                <button id="deleteAnimBtn" class="danger">Eliminar</button>
+                <button id="useAnimBtn" class="secondary">Usar como Pincel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal de Edición de Entidades -->
+    <div id="entityModal" class="modal hidden">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3>Configurar Entidad</h3>
+                <button id="closeEntityModal" class="close-btn">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="entity-config">
+                    <label>ID Único: <input type="text" id="entityId" placeholder="Ej: boss_1"></label>
+                    <label>Tipo:
+                        <select id="entityType">
+                            <option value="enemy">Enemigo</option>
+                            <option value="npc">NPC</option>
+                            <option value="mob">Mob</option>
+                            <option value="object">Objeto Especial</option>
+                            <option value="boss">Jefe</option>
+                            <option value="teleport">Portal (Teleport)</option>
+                            <option value="spawn">Punto de Aparición</option>
+                        </select>
+                    </label>
+                    <label>Atributos (JSON):
+                        <textarea id="entityAttributes" placeholder='{"hp": 100, "dialog": "Hola"}' rows="4"></textarea>
+                    </label>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button id="saveEntityBtn" class="primary">Guardar</button>
+                <button id="deleteEntityBtn" class="danger">Eliminar</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+
+</html>

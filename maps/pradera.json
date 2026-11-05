@@ -24,6 +24,17 @@
         { "type": "wanderer", "x": 380, "y": 400, "patrolRadius": 105 },
         { "type": "guardian", "x": 820, "y": 400, "patrolRadius": 105 }
     ],
+    "npcs": [
+        {
+            "id": "jhonny",
+            "name": "Jhonny",
+            "x": 600,
+            "y": 580,
+            "message": ["como estás!", "Hola!", "Si! te hablo a tí", "ven conmigo"],
+            "history": "Jhonny no sabía leer, pero sabía cuándo la tierra mentía. Aquel año, el señor feudal ordenó sembrar antes de tiempo. Mientras el resto del valle abría surcos, él siguió reparando su azada y removiendo estiércol viejo.",
+            "Personality": 1
+        }
+    ],
     "exits": [
         { "x": 0, "y": 350, "w": 20, "h": 100, "targetMap": "ruinas_este", "targetEntry": "oeste" }
     ],
@@ -33,5 +44,11 @@
     "visuals": {
         "tileset": "/assets/tilesets/pradera.png",
         "background": "#5d9650"
+    },
+    "worldInfo": {
+        "description": "Una pradera abierta, ideal para comenzar la aventura.",
+        "difficulty": "Baja",
+        "type": "Pradera",
+        "startingZone": "Claro central"
     }
 }

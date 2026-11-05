@@ -8,6 +8,8 @@ const loginForm = document.getElementById("login-form");
 const playerNameInput = document.getElementById("player-name");
 const worldModeInput = document.getElementById("world-mode");
 const mapSelect = document.getElementById("map-select");
+const cameraZoomInput = document.getElementById("camera-zoom");
+const cameraZoomValue = document.getElementById("camera-zoom-value");
 const worldPasswordGroup = document.getElementById("world-password-group");
 const worldPasswordInput = document.getElementById("world-password");
 const clothingColorInput = document.getElementById("clothing-color");
@@ -23,6 +25,8 @@ const levelValue = document.getElementById("level-value");
 const combatStats = document.getElementById("combat-stats");
 const xpFill = document.getElementById("xp-fill");
 const xpValue = document.getElementById("xp-value");
+const staminaFill = document.getElementById("stamina-fill");
+const staminaValue = document.getElementById("stamina-value");
 const killsValue = document.getElementById("kills-value");
 const dangerMessage = document.getElementById("danger-message");
 const levelUpPanel = document.getElementById("level-up-panel");
@@ -37,11 +41,34 @@ const joystickContainer = document.getElementById("joystick-container");
 const joystickBase = document.getElementById("joystick-base");
 const joystickKnob = document.getElementById("joystick-knob");
 const fireButton = document.getElementById("fire-button");
+const sprintButton = document.getElementById("sprint-button");
+const npcPanel = document.getElementById("npc-panel");
+const closeNpcBtn = document.getElementById("close-npc-btn");
+const npcName = document.getElementById("npc-name");
+const npcMessage = document.getElementById("npc-message");
+const npcHistory = document.getElementById("npc-history");
+const npcTrust = document.getElementById("npc-trust");
+const npcTalkBtn = document.getElementById("npc-talk-btn");
+const npcFollowBtn = document.getElementById("npc-follow-btn");
+const npcDeclineBtn = document.getElementById("npc-decline-btn");
 const toggleChatBtn = document.getElementById("toggle-chat-btn");
 const closeChatBtn = document.getElementById("close-chat-btn");
 const chatSidebar = document.getElementById("chat-sidebar");
+const mapPreviewArt = document.getElementById("map-preview-art");
+const mapPreviewImage = document.getElementById("map-preview-image");
+const previewMapName = document.getElementById("preview-map-name");
+const previewDescription = document.getElementById("preview-description");
+const previewDifficulty = document.getElementById("preview-difficulty");
+const previewZone = document.getElementById("preview-zone");
+const previewWorldType = document.getElementById("preview-world-type");
+const previewTypeChip = document.getElementById("preview-type-chip");
+const mapPreviewList = document.getElementById("map-preview-list");
 
 const keys = new Set();
+const VIEWPORT_WIDTH = 1200;
+const VIEWPORT_HEIGHT = 800;
+const CAMERA_ZOOM_MIN = 1;
+const CAMERA_ZOOM_MAX = 2.5;
 
 // Estado del Joystick Virtual
 const joystickState = {
@@ -56,6 +83,7 @@ let mouseAim = { dx: 1, dy: 0 };
 let socket = null;
 let myId = null;
 let myName = "";
+let mapOptions = [];
 
 let map = {
     width: canvas.width,
@@ -65,10 +93,17 @@ let map = {
 
 const players = new Map();
 const enemies = new Map();
+const npcs = new Map();
 const projectiles = new Map();
 
 let localHealth = 100;
 let localMaxHealth = 100;
+let localStamina = 100;
+let localMaxStamina = 100;
+let sprintTouchActive = false;
+let activeNpcId = null;
+let activeNpcDetails = null;
+let npcDialogueIndex = 0;
 let localProgression = {
     level: 1,
     xp: 0,
@@ -85,11 +120,64 @@ let localPlayer = {
     direction: "down"
 };
 
+let cameraZoom = 2.0; //1.5 antes
+let currentCamera = {
+    x: 0,
+    y: 0,
+    zoom: cameraZoom,
+    worldX: 0,
+    worldY: 0,
+    visibleWorldWidth: VIEWPORT_WIDTH / cameraZoom,
+    visibleWorldHeight: VIEWPORT_HEIGHT / cameraZoom
+};
+
+const tileImageCache = new Map();
+const playerSpriteImages = new Map();
+const tintedPlayerSpriteCache = new Map();
+let currentMapRender = {
+    id: null,
+    tilesets: new Map(),
+    hasTileLayers: false,
+    staticCanvas: null,
+    staticReady: false,
+    animatedTiles: []
+};
+
 let lastFrameTime = performance.now();
 let lastInputSent = 0;
 
 const INPUT_INTERVAL = 50;
 const REMOTE_SMOOTHING = 12;
+const PLAYER_SPRITE_COLUMNS = 3;
+const PLAYER_SPRITE_ROWS = 4;
+const PLAYER_SPRITE_WIDTH = 16;
+const PLAYER_SPRITE_HEIGHT = 17;
+const PLAYER_SPRITE_SCALE = 1;
+const PLAYER_ANIMATION_MS = 140;
+const DIRECTION_SPRITE_ROWS = {
+    down: 0,
+    right: 1,
+    up: 2,
+    left: 3
+};
+const PLAYER_PALETTE = {
+    clothing: new Map([
+        ["#13c51c", 1],
+        ["#16961c", 0.72],
+        ["#355873", 0.55]
+    ]),
+    skin: new Map([
+        ["#e2ad7e", 1],
+        ["#c97c67", 0.86],
+        ["#895135", 0.58]
+    ]),
+    hair: new Map([
+        ["#6a4c22", 1.08],
+        ["#4a2b00", 0.76],
+        ["#321d00", 0.52]
+    ])
+};
+let lastSentInput = { dx: 0, dy: 0, sprint: false };
 
 async function loadMapOptions() {
     try {
@@ -97,6 +185,7 @@ async function loadMapOptions() {
         if (!response.ok) throw new Error("No se pudieron cargar los mapas");
 
         const maps = await response.json();
+        mapOptions = maps;
         mapSelect.replaceChildren();
 
         for (const mapOption of maps) {
@@ -105,16 +194,96 @@ async function loadMapOptions() {
             option.textContent = mapOption.name;
             mapSelect.appendChild(option);
         }
+        updateMapPreview(mapSelect.value);
     } catch {
         mapSelect.replaceChildren();
         const option = document.createElement("option");
         option.value = "pradera";
         option.textContent = "Mapa principal";
         mapSelect.appendChild(option);
+        mapOptions = [{ id: "pradera", name: "Mapa principal", description: "Un territorio por explorar.", difficulty: "Media", type: "Aventura", startingZone: "Punto de llegada", background: "#5d9650" }];
+        updateMapPreview("pradera");
     }
 }
 
+function updateMapPreview(mapId) {
+    const selected = mapOptions.find(option => option.id === mapId) || mapOptions[0];
+    if (!selected) return;
+    previewMapName.textContent = selected.name;
+    previewDescription.textContent = selected.description;
+    previewDifficulty.textContent = `✧ Dificultad: ${selected.difficulty}`;
+    previewZone.textContent = `⌖ Zona inicial: ${selected.startingZone}`;
+    previewWorldType.textContent = `♜ Tipo: ${selected.type}`;
+    previewTypeChip.textContent = selected.type;
+    mapPreviewArt.style.background = selected.background;
+    mapPreviewImage.src = selected.thumbnail || "";
+    mapPreviewImage.hidden = !selected.thumbnail;
+    mapPreviewList.replaceChildren(...mapOptions.map(option => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `map-preview-card${option.id === selected.id ? " active" : ""}`;
+        button.style.background = option.thumbnail ? `center / cover url(${JSON.stringify(option.thumbnail)})` : option.background;
+        button.textContent = option.name;
+        button.addEventListener("click", () => { mapSelect.value = option.id; updateMapPreview(option.id); });
+        return button;
+    }));
+}
+
+mapSelect.addEventListener("change", () => updateMapPreview(mapSelect.value));
+
+for (const button of document.querySelectorAll("[data-preview-mode]")) {
+    button.addEventListener("click", () => {
+        document.querySelectorAll("[data-preview-mode]").forEach(item => item.classList.toggle("active", item === button));
+        loginScreen.classList.toggle("preview-mobile", button.dataset.previewMode === "mobile");
+    });
+}
+
 loadMapOptions();
+loadPlayerSprites();
+
+canvas.width = VIEWPORT_WIDTH;
+canvas.height = VIEWPORT_HEIGHT;
+configureRenderingContext(ctx);
+updateCameraZoomFromInput();
+
+if (cameraZoomInput) {
+    cameraZoomInput.addEventListener("input", updateCameraZoomFromInput);
+}
+
+function clampValue(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+}
+
+function configureRenderingContext(renderContext) {
+    renderContext.imageSmoothingEnabled = false;
+    renderContext.webkitImageSmoothingEnabled = false;
+    renderContext.mozImageSmoothingEnabled = false;
+    renderContext.msImageSmoothingEnabled = false;
+}
+
+function loadPlayerSprites() {
+    for (let row = 0; row < PLAYER_SPRITE_ROWS; row++) {
+        for (let column = 0; column < PLAYER_SPRITE_COLUMNS; column++) {
+            const key = getPlayerSpriteKey(column, row);
+            playerSpriteImages.set(key, loadTileImage(`/maps/sprite_${column}_${row}.png`));
+        }
+    }
+}
+
+function getPlayerSpriteKey(column, row) {
+    return `${column},${row}`;
+}
+
+function updateCameraZoomFromInput() {
+    const requestedZoom = Number(cameraZoomInput?.value);
+    cameraZoom = clampValue(
+        Number.isFinite(requestedZoom) ? requestedZoom : 1.5,
+        CAMERA_ZOOM_MIN,
+        CAMERA_ZOOM_MAX
+    );
+
+    if (cameraZoomValue) cameraZoomValue.textContent = `${cameraZoom.toFixed(2).replace(/\.?0+$/, "")}x`;
+}
 
 // Detección de pantalla táctil / móvil
 function initMobileDetection() {
@@ -339,8 +508,15 @@ canvas.addEventListener("mousedown", event => {
     const rect = canvas.getBoundingClientRect();
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
-    const targetX = (event.clientX - rect.left) * scaleX;
-    const targetY = (event.clientY - rect.top) * scaleY;
+    const screenX = (event.clientX - rect.left) * scaleX;
+    const screenY = (event.clientY - rect.top) * scaleY;
+    const targetX = (screenX - currentCamera.x) / currentCamera.zoom;
+    const targetY = (screenY - currentCamera.y) / currentCamera.zoom;
+    const clickedNpc = getNpcAt(targetX, targetY);
+    if (clickedNpc) {
+        requestNpcInteraction(clickedNpc.id);
+        return;
+    }
     const dx = targetX - localPlayer.x;
     const dy = targetY - localPlayer.y;
     const length = Math.hypot(dx, dy);
@@ -349,6 +525,15 @@ canvas.addEventListener("mousedown", event => {
 
     mouseAim = { dx: dx / length, dy: dy / length };
     sendShoot(mouseAim);
+});
+
+canvas.addEventListener("pointerup", event => {
+    if (!document.body.classList.contains("is-touch")) return;
+    const rect = canvas.getBoundingClientRect();
+    const targetX = ((event.clientX - rect.left) * canvas.width / rect.width - currentCamera.x) / currentCamera.zoom;
+    const targetY = ((event.clientY - rect.top) * canvas.height / rect.height - currentCamera.y) / currentCamera.zoom;
+    const clickedNpc = getNpcAt(targetX, targetY);
+    if (clickedNpc) requestNpcInteraction(clickedNpc.id);
 });
 
 worldModeInput.addEventListener("change", () => {
@@ -419,6 +604,52 @@ window.addEventListener("keydown", event => {
 window.addEventListener("keyup", event => {
     keys.delete(event.key.toLowerCase());
 });
+
+function interactWithNearestNpc() {
+    let nearest = null;
+    let distance = Infinity;
+    for (const npc of npcs.values()) {
+        const current = Math.hypot(npc.renderX - localPlayer.x, npc.renderY - localPlayer.y);
+        if (current < distance) { nearest = npc; distance = current; }
+    }
+    if (nearest && distance <= 62) requestNpcInteraction(nearest.id);
+}
+
+function getNpcAt(worldX, worldY) {
+    for (const npc of npcs.values()) {
+        if (Math.hypot(npc.renderX - worldX, npc.renderY - worldY) <= (npc.radius || 10) + 12) return npc;
+    }
+    return null;
+}
+
+function requestNpcInteraction(npcId) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !npcId) return;
+    socket.send(JSON.stringify({ type: "interact_npc", npcId }));
+}
+
+function sendNpcAction(type) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !activeNpcId) return;
+    socket.send(JSON.stringify({ type, npcId: activeNpcId }));
+}
+
+window.addEventListener("keydown", event => {
+    if (event.key.toLowerCase() === "e" && !event.repeat) interactWithNearestNpc();
+});
+
+if (closeNpcBtn) closeNpcBtn.addEventListener("click", () => npcPanel.classList.add("hidden"));
+if (npcTalkBtn) npcTalkBtn.addEventListener("click", () => {
+    if (!activeNpcDetails || npcDialogueIndex >= activeNpcDetails.message.length - 1) return;
+    npcDialogueIndex += 1;
+    sendNpcAction("npc_talk");
+    showNpcDetails(activeNpcDetails);
+});
+if (npcFollowBtn) npcFollowBtn.addEventListener("click", () => sendNpcAction("npc_follow"));
+if (npcDeclineBtn) npcDeclineBtn.addEventListener("click", () => npcPanel.classList.add("hidden"));
+if (sprintButton) {
+    const setSprintTouch = active => { sprintTouchActive = active; sprintButton.classList.toggle("active", active); };
+    sprintButton.addEventListener("pointerdown", event => { event.preventDefault(); setSprintTouch(true); });
+    ["pointerup", "pointercancel", "pointerleave"].forEach(type => sprintButton.addEventListener(type, () => setSprintTouch(false)));
+}
 
 window.addEventListener("blur", () => keys.clear());
 
@@ -507,6 +738,7 @@ function handleServerMessage(message) {
         setCurrentMap(message.map);
         players.clear();
         enemies.clear();
+        npcs.clear();
         projectiles.clear();
         return;
     }
@@ -514,7 +746,13 @@ function handleServerMessage(message) {
     if (message.type === "players") {
         updatePlayersFromServer(message.players);
         updateEnemiesFromServer(message.enemies || []);
+        updateNpcsFromServer(message.npcs || []);
         updateProjectilesFromServer(message.projectiles || []);
+        return;
+    }
+
+    if (message.type === "npc_details") {
+        showNpcDetails(message.npc);
         return;
     }
 
@@ -545,12 +783,77 @@ function handleServerMessage(message) {
     }
 }
 
+// function setCurrentMap(nextMap) {
+//     if (!nextMap) return;
+
+//     map = nextMap;
+//     canvas.width = VIEWPORT_WIDTH;
+//     canvas.height = VIEWPORT_HEIGHT;
+//     configureRenderingContext(ctx);
+//     prepareMapRender(map);
+// }
 function setCurrentMap(nextMap) {
     if (!nextMap) return;
 
     map = nextMap;
-    canvas.width = map.width;
-    canvas.height = map.height;
+    resizeCanvas(); // <-- Ajusta el ancho y alto del canvas al tamaño real
+    prepareMapRender(map);
+}
+
+function prepareMapRender(nextMap) {
+    const tilesets = new Map();
+
+    for (const tileset of nextMap.tilesets || []) {
+        if (!tileset || !tileset.id) continue;
+        const src = tileset.src || tileset.path || tileset.name;
+        if (!src) continue;
+
+        tilesets.set(tileset.id, {
+            ...tileset,
+            image: loadTileImage(src)
+        });
+    }
+
+    currentMapRender = {
+        id: nextMap.id || null,
+        tilesets,
+        hasTileLayers: (nextMap.layers || []).some(layer =>
+            layer &&
+            layer.visible !== false &&
+            layer.data &&
+            Object.keys(layer.data).length > 0
+        ),
+        staticCanvas: null,
+        staticReady: false,
+        animatedTiles: []
+    };
+}
+
+function loadTileImage(src) {
+    if (tileImageCache.has(src)) return tileImageCache.get(src);
+
+    const image = new Image();
+    image.loaded = false;
+    image.addEventListener("load", () => {
+        image.loaded = true;
+    });
+    image.addEventListener("error", () => {
+        image.failed = true;
+    });
+    image.src = src;
+    tileImageCache.set(src, image);
+    return image;
+}
+
+function getLocalMovementBounds() {
+    if (map.playableBounds) return map.playableBounds;
+
+    return {
+        x: 0,
+        y: 0,
+        w: map.width,
+        h: map.height
+    };
 }
 
 function updatePlayersFromServer(serverPlayers) {
@@ -592,6 +895,8 @@ function updatePlayersFromServer(serverPlayers) {
         if (serverPlayer.id === myId) {
             localHealth = serverPlayer.health;
             localMaxHealth = serverPlayer.maxHealth;
+            localStamina = serverPlayer.stamina ?? localStamina;
+            localMaxStamina = serverPlayer.maxStamina ?? localMaxStamina;
             updateHealthDisplay();
             updateLocalProgression(serverPlayer);
 
@@ -600,12 +905,17 @@ function updatePlayersFromServer(serverPlayers) {
                 localPlayer.y - serverPlayer.y
             );
 
-            if (distance > 100) {
+            // REEMPLAZA EL IF/ELSE POR ESTE:
+            if (distance > 60) {
+                // Solo salto si hay desincronización crítica (teleport o lag spike)
                 localPlayer.x = serverPlayer.x;
                 localPlayer.y = serverPlayer.y;
-            } else {
-                localPlayer.x += (serverPlayer.x - localPlayer.x) * 0.08;
-                localPlayer.y += (serverPlayer.y - localPlayer.y) * 0.08;
+            } else if (distance > 3) {
+                // ZONA MUERTA: Si la diferencia es menor a 3px (contra una pared o al detenerse),
+                // IGNORAMOS la corrección para evitar el tirón o rebote elástico.
+                // Solo corregimos suavemente si la discrepancia es real (> 3px):
+                localPlayer.x += (serverPlayer.x - localPlayer.x) * 0.12;
+                localPlayer.y += (serverPlayer.y - localPlayer.y) * 0.12;
             }
 
             localPlayer.direction = serverPlayer.direction;
@@ -656,6 +966,39 @@ function updateEnemiesFromServer(serverEnemies) {
     }
 }
 
+function updateNpcsFromServer(serverNpcs) {
+    const receivedIds = new Set();
+    for (const serverNpc of serverNpcs) {
+        receivedIds.add(serverNpc.id);
+        const npc = npcs.get(serverNpc.id) || { id: serverNpc.id, renderX: serverNpc.x, renderY: serverNpc.y };
+        Object.assign(npc, serverNpc, { serverX: serverNpc.x, serverY: serverNpc.y });
+        npcs.set(npc.id, npc);
+    }
+    for (const id of npcs.keys()) if (!receivedIds.has(id)) npcs.delete(id);
+}
+
+function showNpcDetails(npc) {
+    if (!npc || !npcPanel) return;
+    if (activeNpcId !== npc.id) npcDialogueIndex = 0;
+    activeNpcId = npc.id;
+    activeNpcDetails = npc;
+    npcName.textContent = npc.name;
+    const dialogue = npc.message || [];
+    npcDialogueIndex = Math.min(npcDialogueIndex, Math.max(0, dialogue.length - 1));
+    npcMessage.textContent = dialogue[npcDialogueIndex] || "No tiene nada que decir ahora.";
+    npcHistory.textContent = npc.history || "";
+    npcTrust.textContent = npc.following ? "Te acompaña y luchará contigo." : `Confianza: ${npc.trust} / ${npc.requiredTrust}. Habla de nuevo para ganarla.`;
+    if (npcTalkBtn) {
+        npcTalkBtn.disabled = npcDialogueIndex >= dialogue.length - 1;
+        npcTalkBtn.textContent = npcDialogueIndex >= dialogue.length - 1 ? "Fin del diálogo" : "Hablar";
+    }
+    if (npcFollowBtn) {
+        npcFollowBtn.disabled = Boolean(npc.following) || npc.trust < npc.requiredTrust;
+        npcFollowBtn.textContent = npc.following ? "Te está siguiendo" : "Pedir que me siga";
+    }
+    npcPanel.classList.remove("hidden");
+}
+
 function updateProjectilesFromServer(serverProjectiles) {
     const receivedIds = new Set();
 
@@ -687,6 +1030,9 @@ function updateHealthDisplay() {
     const healthPercent = Math.max(0, Math.min(100, localHealth / localMaxHealth * 100));
     healthFill.style.width = `${healthPercent}%`;
     healthValue.textContent = `${localHealth} / ${localMaxHealth}`;
+    const staminaPercent = Math.max(0, Math.min(100, localStamina / Math.max(1, localMaxStamina) * 100));
+    if (staminaFill) staminaFill.style.width = `${staminaPercent}%`;
+    if (staminaValue) staminaValue.textContent = `${Math.round(localStamina)} / ${localMaxStamina}`;
     dangerMessage.classList.toggle("hidden", localHealth > 0);
 }
 
@@ -746,27 +1092,118 @@ function getInput() {
         dy /= length;
     }
 
-    return { dx, dy };
+    return { dx, dy, sprint: (keys.has("shift") || sprintTouchActive) && localStamina > 0 };
 }
+
+function canMoveTo(targetX, targetY, radius = 6) {
+    const bounds = getLocalMovementBounds();
+
+    if (targetX - radius < bounds.x) return false;
+    if (targetY - radius < bounds.y) return false;
+    if (targetX + radius > bounds.x + bounds.w) return false;
+    if (targetY + radius > bounds.y + bounds.h) return false;
+
+    for (const wall of map.walls || []) {
+        const closestX = Math.max(wall.x, Math.min(targetX, wall.x + wall.w));
+        const closestY = Math.max(wall.y, Math.min(targetY, wall.y + wall.h));
+
+        const distX = targetX - closestX;
+        const distY = targetY - closestY;
+
+        if (distX * distX + distY * distY < radius * radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// function update(delta) {
+//     if (!myId || !socket || socket.readyState !== WebSocket.OPEN) return;
+
+//     const input = getInput();
+
+//     const moving =
+//         Math.abs(input.dx) > 0 ||
+//         Math.abs(input.dy) > 0;
+
+//     // Predicción local.
+//     if (moving) {
+//         const speed = 180;
+
+//         localPlayer.x += input.dx * speed * delta;
+//         localPlayer.y += input.dy * speed * delta;
+
+//         const bounds = getLocalMovementBounds();
+//         localPlayer.x = Math.max(bounds.x + 6, Math.min(bounds.x + bounds.w - 6, localPlayer.x));
+//         localPlayer.y = Math.max(bounds.y + 6, Math.min(bounds.y + bounds.h - 6, localPlayer.y));
+
+//         if (Math.abs(input.dx) > Math.abs(input.dy)) {
+//             localPlayer.direction = input.dx > 0 ? "right" : "left";
+//         } else {
+//             localPlayer.direction = input.dy > 0 ? "down" : "up";
+//         }
+//     }
+
+//     // Enviamos intención, no posición.
+//     const now = performance.now();
+
+//     if (now - lastInputSent >= INPUT_INTERVAL) {
+//         socket.send(JSON.stringify({
+//             type: "input",
+//             dx: input.dx,
+//             dy: input.dy
+//         }));
+
+//         lastInputSent = now;
+//     }
+
+//     // Suavizado de jugadores remotos.
+//     for (const player of players.values()) {
+//         if (player.id === myId) continue;
+
+//         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
+
+//         player.renderX +=
+//             (player.serverX - player.renderX) * smoothing;
+
+//         player.renderY +=
+//             (player.serverY - player.renderY) * smoothing;
+//     }
+
+//     for (const enemy of enemies.values()) {
+//         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
+//         enemy.renderX += (enemy.serverX - enemy.renderX) * smoothing;
+//         enemy.renderY += (enemy.serverY - enemy.renderY) * smoothing;
+//     }
+
+//     for (const projectile of projectiles.values()) {
+//         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
+//         projectile.renderX += (projectile.serverX - projectile.renderX) * smoothing;
+//         projectile.renderY += (projectile.serverY - projectile.renderY) * smoothing;
+//     }
+// }
 
 function update(delta) {
     if (!myId || !socket || socket.readyState !== WebSocket.OPEN) return;
 
     const input = getInput();
+    const moving = Math.abs(input.dx) > 0 || Math.abs(input.dy) > 0;
 
-    const moving =
-        Math.abs(input.dx) > 0 ||
-        Math.abs(input.dy) > 0;
-
-    // Predicción local.
+    // Movimiento local con colisión
     if (moving) {
-        const speed = 180;
+        const speed = input.sprint ? 279 : 180;
+        const radius = 6;
 
-        localPlayer.x += input.dx * speed * delta;
-        localPlayer.y += input.dy * speed * delta;
+        const moveStepX = input.dx * speed * delta;
+        const moveStepY = input.dy * speed * delta;
 
-        localPlayer.x = Math.max(16, Math.min(map.width - 16, localPlayer.x));
-        localPlayer.y = Math.max(16, Math.min(map.height - 16, localPlayer.y));
+        // Si el paso completo cabe, avanza. Si choca, no avanza (se frena en seco)
+        if (canMoveTo(localPlayer.x + moveStepX, localPlayer.y, radius)) {
+            localPlayer.x += moveStepX;
+        }
+        if (canMoveTo(localPlayer.x, localPlayer.y + moveStepY, radius)) {
+            localPlayer.y += moveStepY;
+        }
 
         if (Math.abs(input.dx) > Math.abs(input.dy)) {
             localPlayer.direction = input.dx > 0 ? "right" : "left";
@@ -775,36 +1212,42 @@ function update(delta) {
         }
     }
 
-    // Enviamos intención, no posición.
+    // ENVÍO DE INPUT INTELIGENTE (Solución clave al rebote al soltar teclas):
     const now = performance.now();
+    const inputChanged = input.dx !== lastSentInput.dx || input.dy !== lastSentInput.dy || input.sprint !== lastSentInput.sprint;
 
-    if (now - lastInputSent >= INPUT_INTERVAL) {
+    // Si soltaste la tecla (o cambiaste de dirección), enviamos INMEDIATAMENTE
+    // sin esperar al intervalo de 50ms para que el servidor no siga caminando de más:
+    if (inputChanged || now - lastInputSent >= INPUT_INTERVAL) {
         socket.send(JSON.stringify({
             type: "input",
             dx: input.dx,
-            dy: input.dy
+            dy: input.dy,
+            sprint: input.sprint
         }));
 
         lastInputSent = now;
+        lastSentInput = { dx: input.dx, dy: input.dy, sprint: input.sprint };
     }
 
-    // Suavizado de jugadores remotos.
+    // Suavizado de entidades remotas...
     for (const player of players.values()) {
         if (player.id === myId) continue;
-
         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-
-        player.renderX +=
-            (player.serverX - player.renderX) * smoothing;
-
-        player.renderY +=
-            (player.serverY - player.renderY) * smoothing;
+        player.renderX += (player.serverX - player.renderX) * smoothing;
+        player.renderY += (player.serverY - player.renderY) * smoothing;
     }
 
     for (const enemy of enemies.values()) {
         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
         enemy.renderX += (enemy.serverX - enemy.renderX) * smoothing;
         enemy.renderY += (enemy.serverY - enemy.renderY) * smoothing;
+    }
+
+    for (const npc of npcs.values()) {
+        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
+        npc.renderX += (npc.serverX - npc.renderX) * smoothing;
+        npc.renderY += (npc.serverY - npc.renderY) * smoothing;
     }
 
     for (const projectile of projectiles.values()) {
@@ -818,14 +1261,17 @@ function draw() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     const camera = getCameraTranslation();
+    currentCamera = camera;
     ctx.save();
     ctx.translate(camera.x, camera.y);
+    ctx.scale(camera.zoom, camera.zoom);
 
     drawWorld();
 
     for (const enemy of enemies.values()) {
         drawEnemy(enemy);
     }
+    for (const npc of npcs.values()) drawNpc(npc);
 
     for (const projectile of projectiles.values()) {
         drawProjectile(projectile);
@@ -858,30 +1304,52 @@ function draw() {
     ctx.restore();
 }
 
+function drawNpc(npc) {
+    const x = npc.renderX;
+    const y = npc.renderY;
+    ctx.fillStyle = "rgba(0,0,0,.25)";
+    ctx.beginPath(); ctx.ellipse(x, y + 8, 9, 4, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = npc.following ? "#f4c95d" : npc.color || "#76b8d8";
+    ctx.beginPath(); ctx.arc(x, y, npc.radius || 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.font = "9px system-ui"; ctx.textAlign = "center";
+    ctx.fillText(npc.following ? `${npc.name} ★` : npc.name, x, y - 16);
+}
+
 function getCameraTranslation() {
-    if (!document.body.classList.contains("is-touch")) {
-        return { x: 0, y: 0 };
+    const zoom = clampValue(cameraZoom, CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+    const visibleWorldWidth = canvas.width / zoom;
+    const visibleWorldHeight = canvas.height / zoom;
+
+    let cameraX, cameraY;
+
+    // Solo limitamos si el mapa es más ancho que la ventana visible:
+    const bounds = getLocalMovementBounds();
+    if (bounds.w > visibleWorldWidth) {
+        const minCameraX = visibleWorldWidth / 2;
+        const maxCameraX = bounds.w - visibleWorldWidth / 2;
+        cameraX = bounds.x + clampValue(localPlayer.x - bounds.x, minCameraX, maxCameraX);
+    } else {
+        // Si el mapa es pequeño, centramos el mapa directamente
+        cameraX = bounds.x + bounds.w / 2;
     }
 
-    const canvasRect = canvas.getBoundingClientRect();
-    const wrapperRect = canvasWrapper.getBoundingClientRect();
-    const scale = canvasRect.height / canvas.height;
-    const visibleWorldWidth = scale > 0
-        ? wrapperRect.width / scale
-        : canvas.width;
-    const visibleWorldHeight = canvas.height;
-
-    const minCameraX = Math.min(visibleWorldWidth / 2, map.width / 2);
-    const maxCameraX = Math.max(map.width - visibleWorldWidth / 2, map.width / 2);
-    const minCameraY = Math.min(visibleWorldHeight / 2, map.height / 2);
-    const maxCameraY = Math.max(map.height - visibleWorldHeight / 2, map.height / 2);
-
-    const cameraX = Math.max(minCameraX, Math.min(maxCameraX, localPlayer.x));
-    const cameraY = Math.max(minCameraY, Math.min(maxCameraY, localPlayer.y));
+    // Solo limitamos si el mapa es más alto que la ventana visible:
+    if (bounds.h > visibleWorldHeight) {
+        const minCameraY = visibleWorldHeight / 2;
+        const maxCameraY = bounds.h - visibleWorldHeight / 2;
+        cameraY = bounds.y + clampValue(localPlayer.y - bounds.y, minCameraY, maxCameraY);
+    } else {
+        cameraY = bounds.y + bounds.h / 2;
+    }
 
     return {
-        x: canvas.width / 2 - cameraX,
-        y: canvas.height / 2 - cameraY
+        x: Math.round(canvas.width / 2 - cameraX * zoom),
+        y: Math.round(canvas.height / 2 - cameraY * zoom),
+        zoom,
+        worldX: cameraX - visibleWorldWidth / 2,
+        worldY: cameraY - visibleWorldHeight / 2,
+        visibleWorldWidth,
+        visibleWorldHeight
     };
 }
 
@@ -985,7 +1453,7 @@ function drawEnemy(enemy) {
     ctx.fillText(healthText, x, y - radius - 8);
 }
 function drawProjectile(projectile) {
-    ctx.fillStyle = "#f8d66d";
+    ctx.fillStyle = projectile.color || "#f8d66d";
     ctx.beginPath();
     ctx.arc(projectile.renderX, projectile.renderY, 5, 0, Math.PI * 2);
     ctx.fill();
@@ -995,26 +1463,309 @@ function drawProjectile(projectile) {
     ctx.stroke();
 }
 
+// function drawWorld() {
+//     ctx.fillStyle = currentMapRender.hasTileLayers
+//         ? "#000000"
+//         : map.visuals?.background || "#5d9650";
+//     fillVisibleWorldRect();
+
+//     if (currentMapRender.hasTileLayers) {
+//         if (ensureStaticMapCache()) {
+//             drawStaticMapCache();
+//             drawAnimatedTiles();
+//         } else {
+//             drawTileLayers();
+//         }
+//     } else {
+//         drawFallbackGroundPattern();
+//     }
+
+//     for (const wall of map.walls) {
+//         if (!rectIntersectsCamera(wall.x, wall.y, wall.w, wall.h, 24)) continue;
+//         if (!currentMapRender.hasTileLayers) drawWall(wall);
+//     }
+
+//     for (const exit of map.exits || []) {
+//         if (!rectIntersectsCamera(exit.x, exit.y, exit.w, exit.h, 24)) continue;
+//         ctx.fillStyle = "rgba(116, 223, 154, 0.55)";
+//         ctx.fillRect(exit.x, exit.y, exit.w, exit.h);
+//     }
+// }
 function drawWorld() {
-    ctx.fillStyle = map.visuals?.background || "#5d9650";
+    ctx.fillStyle = currentMapRender.hasTileLayers
+        ? "#000000"
+        : map.visuals?.background || "#5d9650";
+    
+    // Rellenamos el área completa del mapa (evita franjas negras cortadas)
     ctx.fillRect(0, 0, map.width, map.height);
 
-    ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
-
-    for (let y = 0; y < map.height; y += 32) {
-        for (let x = 0; x < map.width; x += 32) {
-            if ((x / 32 + y / 32) % 2 === 0) {
-                ctx.fillRect(x, y, 32, 32);
-            }
+    if (currentMapRender.hasTileLayers) {
+        if (ensureStaticMapCache()) {
+            drawStaticMapCache();
+            drawAnimatedTiles();
+        } else {
+            drawTileLayers();
         }
+    } else {
+        drawFallbackGroundPattern();
     }
 
-    for (const wall of map.walls) drawWall(wall);
+    for (const wall of map.walls) {
+        if (!currentMapRender.hasTileLayers) drawWall(wall);
+    }
 
     for (const exit of map.exits || []) {
         ctx.fillStyle = "rgba(116, 223, 154, 0.55)";
         ctx.fillRect(exit.x, exit.y, exit.w, exit.h);
     }
+}
+
+
+function fillVisibleWorldRect() {
+    const x = Math.floor(Math.max(0, currentCamera.worldX - 2));
+    const y = Math.floor(Math.max(0, currentCamera.worldY - 2));
+    const w = Math.ceil(Math.min(map.width - x, currentCamera.visibleWorldWidth + 4));
+    const h = Math.ceil(Math.min(map.height - y, currentCamera.visibleWorldHeight + 4));
+    ctx.fillRect(x, y, w, h);
+}
+
+function rectIntersectsCamera(x, y, w, h, padding = 0) {
+    const minX = currentCamera.worldX - padding;
+    const minY = currentCamera.worldY - padding;
+    const maxX = currentCamera.worldX + currentCamera.visibleWorldWidth + padding;
+    const maxY = currentCamera.worldY + currentCamera.visibleWorldHeight + padding;
+
+    return (
+        x + w >= minX &&
+        y + h >= minY &&
+        x <= maxX &&
+        y <= maxY
+    );
+}
+
+function ensureStaticMapCache() {
+    if (currentMapRender.staticReady && currentMapRender.staticCanvas) return true;
+    if (!currentMapRender.hasTileLayers) return false;
+
+    for (const tileset of currentMapRender.tilesets.values()) {
+        const image = tileset.image;
+        if (image && !image.loaded && !image.failed) return false;
+    }
+
+    const staticCanvas = document.createElement("canvas");
+    staticCanvas.width = map.width;
+    staticCanvas.height = map.height;
+
+    const staticContext = staticCanvas.getContext("2d");
+    configureRenderingContext(staticContext);
+    staticContext.fillStyle = "#000000";
+    staticContext.fillRect(0, 0, staticCanvas.width, staticCanvas.height);
+
+    const animatedTiles = [];
+    const tileSize = map.tileSize || 16;
+
+    for (const layer of map.layers || []) {
+        if (!layer || layer.visible === false || !layer.data) continue;
+
+        for (const [position, tile] of Object.entries(layer.data)) {
+            const coordinates = parseTilePosition(position);
+            if (!coordinates || !tile) continue;
+
+            if (tile.animationId) {
+                animatedTiles.push({
+                    tile,
+                    x: coordinates.tileX * tileSize,
+                    y: coordinates.tileY * tileSize
+                });
+                continue;
+            }
+
+            const frame = getStaticTileFrame(tile);
+            if (!frame) continue;
+
+            const tileset = currentMapRender.tilesets.get(frame.tilesetId);
+            const image = tileset?.image;
+            if (!image || !image.loaded) continue;
+
+            staticContext.drawImage(
+                image,
+                frame.x * tileSize,
+                frame.y * tileSize,
+                tileSize,
+                tileSize,
+                coordinates.tileX * tileSize,
+                coordinates.tileY * tileSize,
+                tileSize,
+                tileSize
+            );
+        }
+    }
+
+    currentMapRender.staticCanvas = staticCanvas;
+    currentMapRender.staticReady = true;
+    currentMapRender.animatedTiles = animatedTiles;
+    return true;
+}
+
+// function drawStaticMapCache() {
+//     const sourceX = Math.floor(Math.max(0, currentCamera.worldX - 2));
+//     const sourceY = Math.floor(Math.max(0, currentCamera.worldY - 2));
+//     const sourceW = Math.ceil(Math.min(map.width - sourceX, currentCamera.visibleWorldWidth + 4));
+//     const sourceH = Math.ceil(Math.min(map.height - sourceY, currentCamera.visibleWorldHeight + 4));
+
+//     if (sourceW <= 0 || sourceH <= 0) return;
+
+//     ctx.drawImage(
+//         currentMapRender.staticCanvas,
+//         sourceX,
+//         sourceY,
+//         sourceW,
+//         sourceH,
+//         sourceX,
+//         sourceY,
+//         sourceW,
+//         sourceH
+//     );
+// }
+
+function drawStaticMapCache() {
+    if (!currentMapRender.staticCanvas) return;
+    ctx.drawImage(currentMapRender.staticCanvas, 0, 0);
+}
+
+function drawAnimatedTiles() {
+    const tileSize = map.tileSize || 16;
+
+    for (const entry of currentMapRender.animatedTiles) {
+        if (!rectIntersectsCamera(entry.x, entry.y, tileSize, tileSize, tileSize)) continue;
+
+        const frame = getCurrentTileFrame(entry.tile);
+        if (!frame) continue;
+
+        const tileset = currentMapRender.tilesets.get(frame.tilesetId);
+        const image = tileset?.image;
+        if (!image || !image.loaded) continue;
+
+        ctx.drawImage(
+            image,
+            frame.x * tileSize,
+            frame.y * tileSize,
+            tileSize,
+            tileSize,
+            entry.x,
+            entry.y,
+            tileSize,
+            tileSize
+        );
+    }
+}
+
+function drawFallbackGroundPattern() {
+    ctx.fillStyle = "rgba(255, 255, 255, 0.045)";
+
+    const startX = Math.max(0, Math.floor(currentCamera.worldX / 32) * 32);
+    const startY = Math.max(0, Math.floor(currentCamera.worldY / 32) * 32);
+    const endX = Math.min(map.width, currentCamera.worldX + currentCamera.visibleWorldWidth + 32);
+    const endY = Math.min(map.height, currentCamera.worldY + currentCamera.visibleWorldHeight + 32);
+
+    for (let y = startY; y < endY; y += 32) {
+        for (let x = startX; x < endX; x += 32) {
+            if ((x / 32 + y / 32) % 2 === 0) {
+                ctx.fillRect(x, y, 32, 32);
+            }
+        }
+    }
+}
+
+function drawTileLayers() {
+    const tileSize = map.tileSize || 16;
+    const padding = tileSize;
+    const minVisibleX = currentCamera.worldX - padding;
+    const minVisibleY = currentCamera.worldY - padding;
+    const maxVisibleX = currentCamera.worldX + currentCamera.visibleWorldWidth + padding;
+    const maxVisibleY = currentCamera.worldY + currentCamera.visibleWorldHeight + padding;
+
+    for (const layer of map.layers || []) {
+        if (!layer || layer.visible === false || !layer.data) continue;
+
+        for (const [position, tile] of Object.entries(layer.data)) {
+            const coordinates = parseTilePosition(position);
+            if (!coordinates) continue;
+
+            const destinationX = coordinates.tileX * tileSize;
+            const destinationY = coordinates.tileY * tileSize;
+            if (
+                destinationX + tileSize < minVisibleX ||
+                destinationY + tileSize < minVisibleY ||
+                destinationX > maxVisibleX ||
+                destinationY > maxVisibleY
+            ) {
+                continue;
+            }
+
+            const frame = getCurrentTileFrame(tile);
+            if (!frame) continue;
+
+            const tileset = currentMapRender.tilesets.get(frame.tilesetId);
+            const image = tileset?.image;
+            if (!image || !image.loaded) continue;
+
+            ctx.drawImage(
+                image,
+                frame.x * tileSize,
+                frame.y * tileSize,
+                tileSize,
+                tileSize,
+                destinationX,
+                destinationY,
+                tileSize,
+                tileSize
+            );
+        }
+    }
+}
+
+function parseTilePosition(position) {
+    const [tileX, tileY] = String(position).split(",").map(Number);
+    if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) return null;
+    return { tileX, tileY };
+}
+
+function getCurrentTileFrame(tile) {
+    if (!tile) return null;
+
+    if (tile.animationId) {
+        const animation = map.animations?.[tile.animationId];
+        if (!animation || !animation.frames?.length || !animation.tilesetId) return null;
+
+        const frameRate = Math.max(1, Number(animation.frameRate) || 200);
+        const frameIndex = Math.floor(performance.now() / frameRate) % animation.frames.length;
+        const frame = animation.frames[frameIndex];
+
+        return {
+            tilesetId: animation.tilesetId,
+            x: Number(frame.x) || 0,
+            y: Number(frame.y) || 0
+        };
+    }
+
+    if (!tile.tilesetId) return null;
+
+    return {
+        tilesetId: tile.tilesetId,
+        x: Number(tile.x) || 0,
+        y: Number(tile.y) || 0
+    };
+}
+
+function getStaticTileFrame(tile) {
+    if (!tile || tile.animationId || !tile.tilesetId) return null;
+
+    return {
+        tilesetId: tile.tilesetId,
+        x: Number(tile.x) || 0,
+        y: Number(tile.y) || 0
+    };
 }
 
 function drawWall(wall) {
@@ -1050,17 +1801,114 @@ function drawTree(x, y) {
     ctx.fill();
 }
 
+// function drawPlayer(player) {
+//     const x = player.x;
+//     const y = player.y;
+//     const sprite = getPlayerSprite(player);
+//     const drawWidth = PLAYER_SPRITE_WIDTH * PLAYER_SPRITE_SCALE;
+//     const drawHeight = PLAYER_SPRITE_HEIGHT * PLAYER_SPRITE_SCALE;
+
+//     ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+//     ctx.beginPath();
+//     ctx.ellipse(x, y + 15, 16, 7, 0, 0, Math.PI * 2);
+//     ctx.fill();
+
+//     if (sprite) {
+//         ctx.drawImage(
+//             sprite,
+//             Math.round(x - drawWidth / 2),
+//             Math.round(y - drawHeight + 20),
+//             drawWidth,
+//             drawHeight
+//         );
+//     } else {
+//         drawFallbackPlayerBody(player, x, y);
+//     }
+
+//     ctx.font = "bold 13px system-ui";
+//     ctx.textAlign = "center";
+
+//     const textWidth = ctx.measureText(player.name).width;
+
+//     ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+//     ctx.fillRect(
+//         x - textWidth / 2 - 5,
+//         y - 55,
+//         textWidth + 10,
+//         18
+//     );
+
+//     ctx.fillStyle = "#ffffff";
+//     ctx.fillText(player.name, x, y - 41);
+// }
 function drawPlayer(player) {
     const x = player.x;
     const y = player.y;
+    const sprite = getPlayerSprite(player);
+    const drawWidth = PLAYER_SPRITE_WIDTH * PLAYER_SPRITE_SCALE;
+    const drawHeight = PLAYER_SPRITE_HEIGHT * PLAYER_SPRITE_SCALE;
 
-    ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+    // Sombra dinámica: se adapta al ancho real del personaje
+    const shadowRadiusX = Math.round(drawWidth * 0.38);
+    const shadowRadiusY = Math.max(3, Math.round(shadowRadiusX * 0.45));
+    ctx.fillStyle = "rgba(0, 0, 0, 0.25)";
     ctx.beginPath();
-    ctx.ellipse(x, y + 15, 16, 7, 0, 0, Math.PI * 2);
+    ctx.ellipse(x, y + 1, shadowRadiusX, shadowRadiusY, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = player.appearance?.clothing || "#536dfe";
+    // Dibujo del sprite anclado limpiamente a los pies (en y)
+    if (sprite) {
+        ctx.drawImage(
+            sprite,
+            Math.round(x - drawWidth / 2),
+            Math.round(y - drawHeight + 2), // Anclaje natural a los pies
+            drawWidth,
+            drawHeight
+        );
+    } else {
+        drawFallbackPlayerBody(player, x, y);
+    }
 
+    // Etiqueta del nombre: Dinámica justo encima de la cabeza (no con valor fijo -55)
+    ctx.font = "bold 12px system-ui";
+    ctx.textAlign = "center";
+    const textWidth = ctx.measureText(player.name).width;
+    const nameY = Math.round(y - drawHeight - 6);
+
+    ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+    ctx.fillRect(
+        Math.round(x - textWidth / 2 - 4),
+        nameY - 13,
+        textWidth + 8,
+        16
+    );
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(player.name, x, nameY);
+
+    // provisonal para mostrar la zona de colision del jugador
+    const COLLISION_RADIUS = 6; // Radio de colisión real del jugador
+
+    // 1. Círculo de colisión
+    ctx.strokeStyle = "#00ffcc"; // Color cian brillante
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(x, y, COLLISION_RADIUS, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 2. Relleno semitransparente para ver el área exacta ocupada
+    ctx.fillStyle = "rgba(0, 255, 204, 0.35)";
+    ctx.fill();
+
+    // 3. Punto rojo exacto en el centro (pivote x, y)
+    ctx.fillStyle = "#ff0055";
+    ctx.beginPath();
+    ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+}
+
+function drawFallbackPlayerBody(player, x, y) {
+    ctx.fillStyle = player.appearance?.clothing || "#536dfe";
     ctx.fillRect(x - 11, y - 6, 22, 25);
 
     ctx.fillStyle = player.appearance?.skin || "#e5b58c";
@@ -1072,22 +1920,112 @@ function drawPlayer(player) {
     ctx.beginPath();
     ctx.arc(x, y - 22, 10, Math.PI, Math.PI * 2);
     ctx.fill();
+}
 
-    ctx.font = "bold 13px system-ui";
-    ctx.textAlign = "center";
+function getPlayerSprite(player) {
+    const direction = DIRECTION_SPRITE_ROWS[player.direction] !== undefined
+        ? player.direction
+        : "down";
+    const row = DIRECTION_SPRITE_ROWS[direction];
+    const column = player.moving
+        ? Math.floor(performance.now() / PLAYER_ANIMATION_MS) % PLAYER_SPRITE_COLUMNS
+        : 0;
 
-    const textWidth = ctx.measureText(player.name).width;
+    return getTintedPlayerSprite(column, row, player.appearance);
+}
 
-    ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
-    ctx.fillRect(
-        x - textWidth / 2 - 5,
-        y - 55,
-        textWidth + 10,
-        18
-    );
+function getTintedPlayerSprite(column, row, appearance = {}) {
+    const sourceKey = getPlayerSpriteKey(column, row);
+    const source = playerSpriteImages.get(sourceKey);
+    if (!source || !source.loaded) return null;
 
-    ctx.fillStyle = "#ffffff";
-    ctx.fillText(player.name, x, y - 41);
+    const colors = normalizeAppearanceColors(appearance);
+    const cacheKey = `${sourceKey}|${colors.clothing}|${colors.skin}|${colors.hair}`;
+    if (tintedPlayerSpriteCache.has(cacheKey)) return tintedPlayerSpriteCache.get(cacheKey);
+
+    const spriteCanvas = document.createElement("canvas");
+    spriteCanvas.width = PLAYER_SPRITE_WIDTH;
+    spriteCanvas.height = PLAYER_SPRITE_HEIGHT;
+
+    const spriteContext = spriteCanvas.getContext("2d");
+    configureRenderingContext(spriteContext);
+    spriteContext.drawImage(source, 0, 0);
+
+    const imageData = spriteContext.getImageData(0, 0, spriteCanvas.width, spriteCanvas.height);
+    tintPlayerImageData(imageData, colors);
+    spriteContext.putImageData(imageData, 0, 0);
+
+    tintedPlayerSpriteCache.set(cacheKey, spriteCanvas);
+    return spriteCanvas;
+}
+
+function normalizeAppearanceColors(appearance = {}) {
+    return {
+        clothing: normalizeHexColor(appearance.clothing, "#536dfe"),
+        skin: normalizeHexColor(appearance.skin, "#e5b58c"),
+        hair: normalizeHexColor(appearance.hair, "#3b2d27")
+    };
+}
+
+function normalizeHexColor(value, fallback) {
+    return /^#[0-9a-f]{6}$/i.test(value || "")
+        ? value.toLowerCase()
+        : fallback;
+}
+
+function tintPlayerImageData(imageData, colors) {
+    const data = imageData.data;
+    const targets = {
+        clothing: hexToRgb(colors.clothing),
+        skin: hexToRgb(colors.skin),
+        hair: hexToRgb(colors.hair)
+    };
+
+    for (let index = 0; index < data.length; index += 4) {
+        if (data[index + 3] === 0) continue;
+
+        const sourceHex = rgbToPaletteKey(data[index], data[index + 1], data[index + 2]);
+        const replacement = getPaletteReplacement(sourceHex, targets);
+        if (!replacement) continue;
+
+        data[index] = replacement.r;
+        data[index + 1] = replacement.g;
+        data[index + 2] = replacement.b;
+    }
+}
+
+function getPaletteReplacement(sourceHex, targets) {
+    for (const [part, palette] of Object.entries(PLAYER_PALETTE)) {
+        const shade = palette.get(sourceHex);
+        if (shade === undefined) continue;
+        return shadeRgb(targets[part], shade);
+    }
+
+    return null;
+}
+
+function shadeRgb(color, shade) {
+    return {
+        r: Math.round(clampValue(color.r * shade, 0, 255)),
+        g: Math.round(clampValue(color.g * shade, 0, 255)),
+        b: Math.round(clampValue(color.b * shade, 0, 255))
+    };
+}
+
+function hexToRgb(hex) {
+    return {
+        r: parseInt(hex.slice(1, 3), 16),
+        g: parseInt(hex.slice(3, 5), 16),
+        b: parseInt(hex.slice(5, 7), 16)
+    };
+}
+
+function rgbToPaletteKey(r, g, b) {
+    return `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`;
+}
+
+function toHexByte(value) {
+    return value.toString(16).padStart(2, "0");
 }
 
 function sendChat() {
@@ -1149,3 +2087,28 @@ function gameLoop(now) {
 }
 
 requestAnimationFrame(gameLoop);
+
+function resizeCanvas() {
+    const wrapper = document.getElementById("canvas-wrapper");
+    if (!wrapper) return;
+    const rect = wrapper.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const width = Math.round(rect.width);
+    const height = Math.round(rect.height);
+    if (canvas.width === width && canvas.height === height) return;
+
+    canvas.width = width;
+    canvas.height = height;
+    configureRenderingContext(ctx);
+}
+
+window.addEventListener("resize", resizeCanvas);
+window.addEventListener("orientationchange", resizeCanvas);
+if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", resizeCanvas);
+}
+if ("ResizeObserver" in window) {
+    new ResizeObserver(resizeCanvas).observe(canvasWrapper);
+}
+requestAnimationFrame(resizeCanvas);

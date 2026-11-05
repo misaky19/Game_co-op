@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const vm = require("vm");
 const WebSocket = require("ws");
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -10,13 +11,33 @@ const TICK_RATE = 20;
 const TICK_MS = 1000 / TICK_RATE;
 
 const PLAYER = {
-    radius: 16,
+    radius: 6,
     speed: 180,
     maxHealth: 100,
     respawnDelayMs: 1800,
     maxNameLength: 16,
     maxChatLength: 160,
     chatCooldownMs: 700
+};
+
+const SPRINT = {
+    multiplier: 1.55,
+    maxStamina: 100,
+    drainPerSecond: 28,
+    recoverPerSecond: 18,
+    minimumToStart: 8
+};
+
+const NPC_DEFAULTS = {
+    radius: 10,
+    speed: 145,
+    followDistance: 38,
+    followConfidence: 3,
+    assistRange: 150,
+    attackRange: 34,
+    damage: 2,
+    attackCooldownMs: 900,
+    color: "#76b8d8"
 };
 
 const PROJECTILE = {
@@ -91,10 +112,13 @@ function loadMapDefinitions() {
     const definitions = new Map();
 
     for (const fileName of fs.readdirSync(MAPS_DIRECTORY)) {
-        if (!fileName.endsWith(".json")) continue;
+        if (!fileName.endsWith(".js") && !fileName.endsWith(".json")) continue;
 
         const filePath = path.join(MAPS_DIRECTORY, fileName);
-        const definition = readJsonFile(filePath);
+        const source = fileName.endsWith(".js")
+            ? loadExternalMapFile(filePath)
+            : readJsonFile(filePath);
+        const definition = normalizeMapDefinition(source, fileName);
 
         if (!definition.id || !definition.name || !definition.width || !definition.height) {
             throw new Error(`Mapa invalido: ${fileName}`);
@@ -109,6 +133,291 @@ function loadMapDefinitions() {
 
     if (definitions.size === 0) throw new Error("No hay mapas configurados en la carpeta maps.");
     return definitions;
+}
+
+function loadExternalMapFile(filePath) {
+    const code = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const sandbox = { window: {} };
+    vm.runInNewContext(code, sandbox, {
+        filename: filePath,
+        timeout: 1000
+    });
+
+    if (!sandbox.window.gameMapData || typeof sandbox.window.gameMapData !== "object") {
+        throw new Error(`El mapa ${path.basename(filePath)} no define window.gameMapData.`);
+    }
+
+    return sandbox.window.gameMapData;
+}
+
+function normalizeMapId(value) {
+    return String(value || "")
+        .trim()
+        .replace(/\.js$/i, "")
+        .replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+function encodeMapAssetPath(assetPath) {
+    return String(assetPath || "")
+        .split(/[\\/]+/)
+        .filter(Boolean)
+        .map(encodeURIComponent)
+        .join("/");
+}
+
+function parseTileKey(key) {
+    const [tileX, tileY] = String(key).split(",").map(Number);
+    if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) return null;
+    return { tileX, tileY };
+}
+
+function tileCenter(key, tileSize) {
+    const tile = parseTileKey(key);
+    if (!tile) return null;
+    return {
+        x: tile.tileX * tileSize + tileSize / 2,
+        y: tile.tileY * tileSize + tileSize / 2
+    };
+}
+
+function normalizeRect(rect, tileSize) {
+    return {
+        x: Number(rect.x) || 0,
+        y: Number(rect.y) || 0,
+        w: Number(rect.w ?? rect.width ?? tileSize) || tileSize,
+        h: Number(rect.h ?? rect.height ?? tileSize) || tileSize
+    };
+}
+
+function resolveEnemyType(entityType, attributes = {}) {
+    const requestedType = attributes.enemyType ?? attributes.type;
+    if (typeof requestedType === "string") return requestedType;
+    if (entityType === "boss") return "jefe_ruinas";
+    if (entityType === "mob") return "wanderer";
+    if (requestedType === 2) return "sentinel";
+    return "guardian";
+}
+
+function getExternalMapTileBounds(source) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+
+    for (const layer of source.layers || []) {
+        if (!layer || layer.visible === false || !layer.data) continue;
+
+        for (const key of Object.keys(layer.data)) {
+            const tile = parseTileKey(key);
+            if (!tile) continue;
+
+            minX = Math.min(minX, tile.tileX);
+            minY = Math.min(minY, tile.tileY);
+            maxX = Math.max(maxX, tile.tileX);
+            maxY = Math.max(maxY, tile.tileY);
+        }
+    }
+
+    if (!Number.isFinite(minX)) {
+        return {
+            minX: 0,
+            minY: 0,
+            maxX: Math.max(0, (Number(source.width) || 1) - 1),
+            maxY: Math.max(0, (Number(source.height) || 1) - 1)
+        };
+    }
+
+    return { minX, minY, maxX, maxY };
+}
+
+function findExternalMapSpawn(source, bounds, tileSize) {
+    const rawCollisions = source.rawCollisions || {};
+    const occupiedTiles = new Set();
+
+    for (const layer of source.layers || []) {
+        if (!layer || layer.visible === false || !layer.data) continue;
+        for (const key of Object.keys(layer.data)) occupiedTiles.add(key);
+    }
+
+    const centerX = (bounds.minX + bounds.maxX) / 2;
+    const centerY = (bounds.minY + bounds.maxY) / 2;
+    let bestTile = null;
+    let bestDistance = Infinity;
+
+    for (const key of occupiedTiles) {
+        if (rawCollisions[key]) continue;
+
+        const tile = parseTileKey(key);
+        if (!tile) continue;
+
+        const distance = Math.hypot(tile.tileX - centerX, tile.tileY - centerY);
+        if (distance < bestDistance) {
+            bestTile = tile;
+            bestDistance = distance;
+        }
+    }
+
+    if (!bestTile) {
+        bestTile = {
+            tileX: bounds.minX,
+            tileY: bounds.minY
+        };
+    }
+
+    return {
+        x: bestTile.tileX * tileSize + tileSize / 2,
+        y: bestTile.tileY * tileSize + tileSize / 2
+    };
+}
+
+function normalizeMapDefinition(source, fileName) {
+    if (source.layers || source.tilesets || source.collisions || source.rawCollisions) {
+        return normalizeExternalMap(source, fileName);
+    }
+
+    const id = normalizeMapId(source.id || fileName);
+    const width = Number(source.width) || 1200;
+    const height = Number(source.height) || 800;
+
+    return {
+        id,
+        name: source.name || source.mapName || id,
+        tileSize: Number(source.tileSize) || 32,
+        gridWidth: source.gridWidth || null,
+        gridHeight: source.gridHeight || null,
+        width,
+        height,
+        tilesets: source.tilesets || [],
+        layers: source.layers || [],
+        animations: source.animations || {},
+        walls: (source.walls || source.collisions || []).map(rect => normalizeRect(rect, 32)),
+        rawCollisions: source.rawCollisions || {},
+        spawn: source.spawn || { x: width / 2, y: height / 2 },
+        entries: source.entries || {},
+        exits: (source.exits || []).map(exit => ({
+            x: Number(exit.x) || 0,
+            y: Number(exit.y) || 0,
+            w: Number(exit.w ?? exit.width ?? 32) || 32,
+            h: Number(exit.h ?? exit.height ?? 32) || 32,
+            targetMap: normalizeMapId(exit.targetMap || id),
+            targetEntry: exit.targetEntry || "spawn"
+        })),
+        enemies: source.enemies || [],
+        npcs: source.npcs || [],
+        visuals: source.visuals || {},
+        worldInfo: source.worldInfo || {}
+    };
+}
+
+function normalizeExternalMap(source, fileName) {
+    const tileSize = Number(source.tileSize) || 16;
+    const bounds = getExternalMapTileBounds(source);
+    const gridWidth = Number(source.width) || bounds.maxX + 1;
+    const gridHeight = Number(source.height) || bounds.maxY + 1;
+    const playableBounds = {
+        x: bounds.minX * tileSize,
+        y: bounds.minY * tileSize,
+        w: (bounds.maxX - bounds.minX + 1) * tileSize,
+        h: (bounds.maxY - bounds.minY + 1) * tileSize
+    };
+    const id = normalizeMapId(source.id || fileName);
+    const entries = {};
+    const enemies = [];
+    const exits = [];
+    const npcs = [];
+    let spawn = null;
+
+    for (const [cell, entity] of Object.entries(source.entities || {})) {
+        const position = tileCenter(cell, tileSize);
+        if (!position || !entity || typeof entity !== "object") continue;
+
+        const attributes = entity.attributes || {};
+        if (entity.id) entries[entity.id] = position;
+
+        if (entity.type === "spawn") {
+            spawn = position;
+            entries.spawn = position;
+            continue;
+        }
+
+        if (entity.type === "teleport") {
+            exits.push({
+                x: position.x - tileSize / 2,
+                y: position.y - tileSize / 2,
+                w: tileSize,
+                h: tileSize,
+                targetMap: normalizeMapId(attributes.targetMap || id),
+                targetEntry: attributes.targetEntry || attributes.entity_ID || attributes.targetEntityID || "spawn"
+            });
+            continue;
+        }
+
+        if (["enemy", "mob", "boss"].includes(entity.type)) {
+            enemies.push({
+                type: resolveEnemyType(entity.type, attributes),
+                x: position.x,
+                y: position.y,
+                patrolRadius: Number(attributes.patrol_radius ?? attributes.patrolRadius) || undefined
+            });
+        }
+        if (entity.type === "npc") {
+            npcs.push({
+                ...attributes,
+                id: attributes.id || entity.id || `npc_${cell}`,
+                x: position.x,
+                y: position.y
+            });
+        }
+    }
+
+    for (const entry of source.entries || []) {
+        if (!entry || !entry.id) continue;
+        entries[entry.id] = {
+            x: Number(entry.x) || 0,
+            y: Number(entry.y) || 0
+        };
+    }
+
+    for (const exit of source.exits || []) {
+        if (!exit) continue;
+        exits.push({
+            x: Number(exit.x) || 0,
+            y: Number(exit.y) || 0,
+            w: Number(exit.w ?? exit.width ?? tileSize) || tileSize,
+            h: Number(exit.h ?? exit.height ?? tileSize) || tileSize,
+            targetMap: normalizeMapId(exit.targetMap || id),
+            targetEntry: exit.targetEntry || "spawn"
+        });
+    }
+
+    return {
+        id,
+        name: source.name || source.mapName || id,
+        tileSize,
+        gridWidth,
+        gridHeight,
+        width: gridWidth * tileSize,
+        height: gridHeight * tileSize,
+        tilesets: (source.tilesets || []).map(tileset => ({
+            id: tileset.id,
+            name: tileset.name,
+            src: /^(data:|blob:|https?:\/\/|\/)/i.test(String(tileset.src || tileset.name || ""))
+                ? String(tileset.src || tileset.name)
+                : `/maps/${encodeMapAssetPath(tileset.src || tileset.name)}`
+        })),
+        layers: source.layers || [],
+        animations: source.animations || {},
+        walls: (source.collisions || []).map(rect => normalizeRect(rect, tileSize)),
+        rawCollisions: source.rawCollisions || {},
+        spawn: spawn || entries.spawn || findExternalMapSpawn(source, bounds, tileSize),
+        entries,
+        exits,
+        enemies,
+        npcs: source.npcs || npcs,
+        playableBounds,
+        visuals: source.visuals || {},
+        worldInfo: source.worldInfo || {}
+    };
 }
 
 function loadEnemyTypes() {
@@ -170,15 +479,29 @@ function randomBetween(min, max) {
     return min + Math.random() * (max - min);
 }
 
-function createEnemy(enemyDefinition) {
+function createEnemy(enemyDefinition, mapDefinition = null) {
     const type = enemyTypes.get(enemyDefinition.type);
     if (!type) throw new Error(`Tipo de enemigo no encontrado: ${enemyDefinition.type}`);
 
+    const radius = type.radius || ENEMY_TYPE_DEFAULTS.radius;
+    const bounds = mapDefinition ? getMovementBounds(mapDefinition) : null;
+    const homeX = mapDefinition
+        ? clamp(enemyDefinition.x, bounds.x + radius, bounds.x + bounds.w - radius)
+        : enemyDefinition.x;
+    const homeY = mapDefinition
+        ? clamp(enemyDefinition.y, bounds.y + radius, bounds.y + bounds.h - radius)
+        : enemyDefinition.y;
     const patrolRadius = enemyDefinition.patrolRadius ?? type.patrolRadius;
     const angle = Math.random() * Math.PI * 2;
     const distance = randomBetween(0, patrolRadius * 0.65);
-    const spawnX = enemyDefinition.x + Math.cos(angle) * distance;
-    const spawnY = enemyDefinition.y + Math.sin(angle) * distance;
+    const rawSpawnX = homeX + Math.cos(angle) * distance;
+    const rawSpawnY = homeY + Math.sin(angle) * distance;
+    const spawnX = mapDefinition
+        ? clamp(rawSpawnX, bounds.x + radius, bounds.x + bounds.w - radius)
+        : rawSpawnX;
+    const spawnY = mapDefinition
+        ? clamp(rawSpawnY, bounds.y + radius, bounds.y + bounds.h - radius)
+        : rawSpawnY;
 
     return {
         id: createId(),
@@ -186,10 +509,10 @@ function createEnemy(enemyDefinition) {
         y: spawnY,
         spawnX,
         spawnY,
-        homeX: enemyDefinition.x,
-        homeY: enemyDefinition.y,
-        targetX: enemyDefinition.x,
-        targetY: enemyDefinition.y,
+        homeX,
+        homeY,
+        targetX: homeX,
+        targetY: homeY,
         patrolRadius,
         state: "patrol",
         typeId: type.id,
@@ -205,8 +528,37 @@ function createEnemy(enemyDefinition) {
 
 function createWorldEnemies(mapDefinition) {
     return new Map((mapDefinition.enemies || []).map(enemyDefinition => {
-        const enemy = createEnemy(enemyDefinition);
+        const enemy = createEnemy(enemyDefinition, mapDefinition);
         return [enemy.id, enemy];
+    }));
+}
+
+function normalizeNpcDefinition(definition, index) {
+    const source = definition && typeof definition === "object" ? definition : {};
+    const messages = Array.isArray(source.message) ? source.message.filter(item => typeof item === "string") : [];
+    return {
+        id: String(source.id || source.name || `npc-${index}`).replace(/[^a-zA-Z0-9_-]/g, "_") || `npc-${index}`,
+        name: sanitizeName(source.name || `Habitante ${index + 1}`),
+        message: messages.slice(0, 12),
+        history: typeof source.history === "string" ? source.history.slice(0, 1200) : "",
+        personality: Number.isFinite(Number(source.Personality ?? source.personality)) ? Number(source.Personality ?? source.personality) : 0,
+        x: Number(source.x) || 0,
+        y: Number(source.y) || 0,
+        color: typeof source.color === "string" ? source.color : NPC_DEFAULTS.color
+    };
+}
+
+function createWorldNpcs(mapDefinition) {
+    return new Map((mapDefinition.npcs || []).map((definition, index) => {
+        const npc = normalizeNpcDefinition(definition, index);
+        const bounds = getMovementBounds(mapDefinition);
+        npc.homeX = clamp(npc.x, bounds.x + NPC_DEFAULTS.radius, bounds.x + bounds.w - NPC_DEFAULTS.radius);
+        npc.homeY = clamp(npc.y, bounds.y + NPC_DEFAULTS.radius, bounds.y + bounds.h - NPC_DEFAULTS.radius);
+        npc.x = npc.homeX;
+        npc.y = npc.homeY;
+        npc.followingPlayerId = null;
+        npc.lastAttack = 0;
+        return [npc.id, npc];
     }));
 }
 
@@ -217,6 +569,7 @@ function createMapStates() {
             definition: mapDefinition,
             players: new Map(),
             enemies: new Map(),
+            npcs: new Map(),
             projectiles: new Map(),
             entitiesInitialized: false
         }
@@ -227,6 +580,7 @@ function ensureMapEntities(mapState) {
     if (mapState.entitiesInitialized) return;
 
     mapState.enemies = createWorldEnemies(mapState.definition);
+    mapState.npcs = createWorldNpcs(mapState.definition);
     mapState.entitiesInitialized = true;
 }
 
@@ -279,6 +633,20 @@ function clamp(value, min, max) {
     return Math.max(min, Math.min(max, value));
 }
 
+function getMovementBounds(mapDefinition) {
+    const bounds = mapDefinition.playableBounds;
+    if (!bounds) {
+        return {
+            x: 0,
+            y: 0,
+            w: mapDefinition.width,
+            h: mapDefinition.height
+        };
+    }
+
+    return bounds;
+}
+
 function circleIntersectsRect(cx, cy, radius, rect) {
     const closestX = clamp(cx, rect.x, rect.x + rect.w);
     const closestY = clamp(cy, rect.y, rect.y + rect.h);
@@ -288,10 +656,11 @@ function circleIntersectsRect(cx, cy, radius, rect) {
 }
 
 function isBlocked(mapDefinition, x, y, radius = PLAYER.radius) {
-    if (x - radius < 0) return true;
-    if (y - radius < 0) return true;
-    if (x + radius > mapDefinition.width) return true;
-    if (y + radius > mapDefinition.height) return true;
+    const bounds = getMovementBounds(mapDefinition);
+    if (x - radius < bounds.x) return true;
+    if (y - radius < bounds.y) return true;
+    if (x + radius > bounds.x + bounds.w) return true;
+    if (y + radius > bounds.y + bounds.h) return true;
     return (mapDefinition.walls || []).some(wall => circleIntersectsRect(x, y, radius, wall));
 }
 
@@ -331,8 +700,9 @@ function tryMove(mapDefinition, entity, dx, dy, deltaSeconds, radius = PLAYER.ra
     if (!isBlocked(mapDefinition, nextX, entity.y, radius)) entity.x = nextX;
     if (!isBlocked(mapDefinition, entity.x, nextY, radius)) entity.y = nextY;
 
-    entity.x = clamp(entity.x, radius, mapDefinition.width - radius);
-    entity.y = clamp(entity.y, radius, mapDefinition.height - radius);
+    const bounds = getMovementBounds(mapDefinition);
+    entity.x = clamp(entity.x, bounds.x + radius, bounds.x + bounds.w - radius);
+    entity.y = clamp(entity.y, bounds.y + radius, bounds.y + bounds.h - radius);
 
     return Math.hypot(entity.x - previousX, entity.y - previousY) > 0.01;
 }
@@ -355,6 +725,20 @@ function publicPlayer(player) {
         damage: player.damage,
         projectileCount: player.projectileCount,
         pendingLevelUps: player.pendingLevelUps
+        ,stamina: Math.round(player.stamina)
+        ,maxStamina: SPRINT.maxStamina
+    };
+}
+
+function publicNpc(npc, viewerId) {
+    return {
+        id: npc.id,
+        name: npc.name,
+        x: Number(npc.x.toFixed(3)),
+        y: Number(npc.y.toFixed(3)),
+        radius: NPC_DEFAULTS.radius,
+        color: npc.color,
+        following: npc.followingPlayerId === viewerId
     };
 }
 
@@ -381,7 +765,8 @@ function publicProjectile(projectile) {
     return {
         id: projectile.id,
         x: Number(projectile.x.toFixed(3)),
-        y: Number(projectile.y.toFixed(3))
+        y: Number(projectile.y.toFixed(3)),
+        color: projectile.color || "#f9d65c"
     };
 }
 
@@ -454,11 +839,32 @@ function publicMap(mapDefinition) {
     return {
         id: mapDefinition.id,
         name: mapDefinition.name,
+        tileSize: mapDefinition.tileSize,
+        gridWidth: mapDefinition.gridWidth,
+        gridHeight: mapDefinition.gridHeight,
         width: mapDefinition.width,
         height: mapDefinition.height,
+        tilesets: mapDefinition.tilesets || [],
+        layers: mapDefinition.layers || [],
+        animations: mapDefinition.animations || {},
         walls: mapDefinition.walls || [],
         exits: mapDefinition.exits || [],
+        playableBounds: mapDefinition.playableBounds || null,
         visuals: mapDefinition.visuals || {}
+    };
+}
+
+function publicMapOption(mapDefinition) {
+    const details = mapDefinition.worldInfo || {};
+    return {
+        id: mapDefinition.id,
+        name: mapDefinition.name,
+        description: details.description || "Un territorio por explorar.",
+        difficulty: details.difficulty || "Media",
+        type: details.type || "Aventura",
+        startingZone: details.startingZone || "Punto de llegada",
+        thumbnail: details.thumbnail || null,
+        background: mapDefinition.visuals?.background || "#243b55"
     };
 }
 
@@ -475,10 +881,13 @@ function broadcastMapState(world, mapId) {
         enemies: visibleEnemies,
         projectiles: Array.from(mapState.projectiles.values(), publicProjectile)
     };
-
-    const data = JSON.stringify(payload);
     for (const player of mapState.players.values()) {
-        if (player.socket.readyState === WebSocket.OPEN) player.socket.send(data);
+        if (player.socket.readyState === WebSocket.OPEN) {
+            player.socket.send(JSON.stringify({
+                ...payload,
+                npcs: Array.from(mapState.npcs.values(), npc => publicNpc(npc, player.id))
+            }));
+        }
     }
 }
 
@@ -722,6 +1131,28 @@ function updateEnemy(mapState, enemy, deltaSeconds, now) {
         }
     }
 }
+
+function updateNpcs(mapState, deltaSeconds, now) {
+    for (const npc of mapState.npcs.values()) {
+        const leader = npc.followingPlayerId && mapState.players.get(npc.followingPlayerId);
+        if (!leader || leader.health <= 0) { npc.followingPlayerId = null; continue; }
+        const distance = Math.hypot(leader.x - npc.x, leader.y - npc.y);
+        if (distance > NPC_DEFAULTS.followDistance) {
+            tryMove(mapState.definition, npc, leader.x - npc.x, leader.y - npc.y, deltaSeconds, NPC_DEFAULTS.radius, NPC_DEFAULTS.speed);
+        }
+        let target = null;
+        let closest = NPC_DEFAULTS.assistRange;
+        for (const enemy of mapState.enemies.values()) {
+            if (enemy.health <= 0) continue;
+            const enemyDistance = Math.hypot(enemy.x - npc.x, enemy.y - npc.y);
+            if (enemyDistance < closest) { target = enemy; closest = enemyDistance; }
+        }
+        if (target && closest <= NPC_DEFAULTS.assistRange && now - npc.lastAttack >= NPC_DEFAULTS.attackCooldownMs) {
+            npc.lastAttack = now;
+            createNpcProjectile(npc, mapState, target);
+        }
+    }
+}
 function updateEnemyRespawns(mapState, now) {
     for (const [enemyId, enemy] of mapState.enemies) {
         if (enemy.summoned && enemy.health <= 0) {
@@ -748,6 +1179,8 @@ function updatePlayerRespawn(mapState, player, now) {
     ensureMapEntities(initialMapState);
     const spawn = findSpawnPosition(initialMapState);
 
+    movePlayerFollowers(mapState, initialMapState, player, spawn);
+
     mapState.players.delete(player.id);
     initialMapState.players.set(player.id, player);
     player.mapId = player.initialMapId;
@@ -765,6 +1198,20 @@ function updatePlayerRespawn(mapState, player, now) {
     });
     broadcastSystemMessage({ players: initialMapState.players }, `${player.name} ha vuelto al mundo.`);
     return true;
+}
+
+function movePlayerFollowers(fromMapState, toMapState, player, destination) {
+    if (!fromMapState || fromMapState === toMapState) return;
+    for (const [npcId, npc] of fromMapState.npcs) {
+        if (npc.followingPlayerId !== player.id) continue;
+        fromMapState.npcs.delete(npcId);
+        const offset = (toMapState.npcs.size % 3) * 16;
+        npc.x = destination.x - 26 - offset;
+        npc.y = destination.y + offset;
+        npc.homeX = npc.x;
+        npc.homeY = npc.y;
+        toMapState.npcs.set(npcId, npc);
+    }
 }
 
 function updateProjectiles(mapState, deltaSeconds, now) {
@@ -841,7 +1288,24 @@ function createProjectile(player, mapState, dx, dy, angleOffset) {
         dx: shotDx,
         dy: shotDy,
         damage: player.damage,
+        color: "#f9d65c",
         expiresAt: now + PROJECTILE.lifetimeMs
+    });
+}
+
+function createNpcProjectile(npc, mapState, target) {
+    const distance = Math.hypot(target.x - npc.x, target.y - npc.y);
+    if (distance < 1) return;
+    const dx = (target.x - npc.x) / distance;
+    const dy = (target.y - npc.y) / distance;
+    const id = createId();
+    mapState.projectiles.set(id, {
+        id,
+        ownerId: npc.id,
+        x: npc.x + dx * (NPC_DEFAULTS.radius + 6),
+        y: npc.y + dy * (NPC_DEFAULTS.radius + 6),
+        dx, dy, damage: 1, color: "#71d7ff",
+        expiresAt: Date.now() + PROJECTILE.lifetimeMs
     });
 }
 
@@ -865,6 +1329,7 @@ function transitionPlayer(world, player, exit) {
     ensureMapEntities(targetMapState);
 
     const currentMapState = world.maps.get(player.mapId);
+    movePlayerFollowers(currentMapState, targetMapState, player, targetEntry);
     currentMapState.players.delete(player.id);
     targetMapState.players.set(player.id, player);
     player.mapId = targetMap.id;
@@ -894,10 +1359,7 @@ function checkMapTransition(world, player) {
     return exit ? transitionPlayer(world, player, exit) : false;
 }
 
-function serveStatic(req, res) {
-    let requestPath = req.url.split("?")[0];
-    if (requestPath === "/") requestPath = "/index.html";
-
+function serveFileFromRoot(req, res, rootDirectory, requestPath) {
     const normalized = path.posix.normalize(requestPath);
     if (normalized.includes("..")) {
         res.writeHead(403);
@@ -905,33 +1367,51 @@ function serveStatic(req, res) {
         return;
     }
 
-    const filePath = path.join(__dirname, "public", normalized);
+    const safePath = decodeURIComponent(normalized).replace(/^\/+/, "");
+    const filePath = path.join(rootDirectory, safePath);
+    const resolvedRoot = path.resolve(rootDirectory);
+    const resolvedFile = path.resolve(filePath);
 
-    fs.stat(filePath, (error, stat) => {
+    if (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(resolvedRoot + path.sep)) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+    }
+
+    fs.stat(resolvedFile, (error, stat) => {
         if (error || !stat.isFile()) {
             res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
             res.end("Not found");
             return;
         }
 
-        const extension = path.extname(filePath).toLowerCase();
+        const extension = path.extname(resolvedFile).toLowerCase();
 
         res.writeHead(200, {
             "Content-Type": MIME_TYPES[extension] || "application/octet-stream",
             "Cache-Control": "no-cache"
         });
 
-        fs.createReadStream(filePath).pipe(res);
+        fs.createReadStream(resolvedFile).pipe(res);
     });
+}
+
+function serveStatic(req, res) {
+    let requestPath = req.url.split("?")[0];
+    if (requestPath === "/") requestPath = "/index.html";
+
+    if (requestPath.startsWith("/maps/")) {
+        serveFileFromRoot(req, res, MAPS_DIRECTORY, requestPath.slice("/maps/".length));
+        return;
+    }
+
+    serveFileFromRoot(req, res, path.join(__dirname, "public"), requestPath);
 }
 
 const server = http.createServer((req, res) => {
     if (req.url === "/maps") {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify(Array.from(mapDefinitions.values(), mapDefinition => ({
-            id: mapDefinition.id,
-            name: mapDefinition.name
-        }))));
+        res.end(JSON.stringify(Array.from(mapDefinitions.values(), publicMapOption)));
         return;
     }
 
@@ -1024,7 +1504,9 @@ wss.on("connection", socket => {
                 projectileCount: PROGRESSION.baseProjectiles,
                 pendingLevelUps: 0,
                 deadUntil: 0,
-                input: { dx: 0, dy: 0 },
+                input: { dx: 0, dy: 0, sprint: false },
+                stamina: SPRINT.maxStamina,
+                npcTrust: {},
                 lastChat: 0,
                 lastShot: 0,
                 mapId: requestedMapId,
@@ -1062,6 +1544,34 @@ wss.on("connection", socket => {
 
             player.input.dx = clamp(dx, -1, 1);
             player.input.dy = clamp(dy, -1, 1);
+            player.input.sprint = Boolean(message.sprint);
+            return;
+        }
+
+        if (message.type === "interact_npc") {
+            const mapState = world.maps.get(player.mapId);
+            const npc = mapState.npcs.get(String(message.npcId || ""));
+            if (!npc || Math.hypot(player.x - npc.x, player.y - npc.y) > 62) return;
+            send(socket, { type: "npc_details", npc: {
+                id: npc.id, name: npc.name, message: npc.message, history: npc.history,
+                personality: npc.personality, trust: player.npcTrust[npc.id] || 0, requiredTrust: NPC_DEFAULTS.followConfidence,
+                following: npc.followingPlayerId === player.id
+            }});
+            return;
+        }
+
+        if (message.type === "npc_talk" || message.type === "npc_follow") {
+            const mapState = world.maps.get(player.mapId);
+            const npc = mapState.npcs.get(String(message.npcId || ""));
+            if (!npc || Math.hypot(player.x - npc.x, player.y - npc.y) > 62) return;
+            if (message.type === "npc_talk") player.npcTrust[npc.id] = Math.min(NPC_DEFAULTS.followConfidence, (player.npcTrust[npc.id] || 0) + 1);
+            const trust = player.npcTrust[npc.id] || 0;
+            if (message.type === "npc_follow" && trust >= NPC_DEFAULTS.followConfidence && (!npc.followingPlayerId || npc.followingPlayerId === player.id)) npc.followingPlayerId = player.id;
+            send(socket, { type: "npc_details", npc: {
+                id: npc.id, name: npc.name, message: npc.message, history: npc.history,
+                personality: npc.personality, trust, requiredTrust: NPC_DEFAULTS.followConfidence,
+                following: npc.followingPlayerId === player.id
+            }});
             return;
         }
 
@@ -1161,6 +1671,9 @@ const gameLoop = setInterval(() => {
 
             const { dx, dy } = player.input;
             player.moving = Math.abs(dx) > 0 || Math.abs(dy) > 0;
+            const sprinting = player.moving && player.input.sprint && player.stamina >= SPRINT.minimumToStart;
+            if (sprinting) player.stamina = Math.max(0, player.stamina - SPRINT.drainPerSecond * deltaSeconds);
+            else player.stamina = Math.min(SPRINT.maxStamina, player.stamina + SPRINT.recoverPerSecond * deltaSeconds);
 
             if (player.moving) {
                 if (Math.abs(dx) > Math.abs(dy)) {
@@ -1169,7 +1682,7 @@ const gameLoop = setInterval(() => {
                     player.direction = dy > 0 ? "down" : "up";
                 }
 
-                tryMove(mapState.definition, player, dx, dy, deltaSeconds);
+                tryMove(mapState.definition, player, dx, dy, deltaSeconds, PLAYER.radius, PLAYER.speed * (sprinting ? SPRINT.multiplier : 1));
             }
 
             checkMapTransition(world, player);
@@ -1183,6 +1696,8 @@ const gameLoop = setInterval(() => {
             for (const enemy of mapState.enemies.values()) {
                 updateEnemy(mapState, enemy, deltaSeconds, now);
             }
+
+            updateNpcs(mapState, deltaSeconds, now);
 
             updateProjectiles(mapState, deltaSeconds, now);
             broadcastMapState(world, mapState.definition.id);

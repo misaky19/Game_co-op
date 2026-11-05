@@ -9,12 +9,13 @@
 <body>
 <main class="game-shell">
 
-    <section id="login-screen" class="panel">
-        <div class="logo">N3DAXA</div>
-        <h1>RPG Online</h1>
-        <p>Entra con un nombre temporal y comparte el mundo con otros jugadores.</p>
-
-        <form id="login-form">
+    <section id="login-screen" class="panel login-panel">
+        <header class="login-header">
+            <div class="login-brand"><span class="logo">N3DAXA</span><span></span><h1>RPG Online</h1></div>
+            <!-- <div class="preview-mode"><button class="preview-mode-btn active" type="button" data-preview-mode="desktop">▣ Vista PC</button><button class="preview-mode-btn" type="button" data-preview-mode="mobile">▯ Vista móvil</button></div> -->
+        </header>
+        <div class="login-content">
+        <form id="login-form" class="login-form">
             <label for="player-name">Nombre</label>
             <input id="player-name" type="text" maxlength="16"
                    autocomplete="off" placeholder="Ej. Elia" required>
@@ -25,10 +26,17 @@
                 <option value="join">Unirme a un mundo existente</option>
             </select>
 
-            <label for="map-select">Mapa inicial</label>
+            <label id="map-info-select" for="map-select">Mapa inicial</label>
             <select id="map-select" required>
                 <option value="">Cargando mapas...</option>
             </select>
+
+            <label for="camera-zoom">Acercamiento del mapa</label>
+            <div class="zoom-control">
+                <input id="camera-zoom" type="range" min="1" max="2.5" step="0.25" value="1.5">
+                <span id="camera-zoom-value">1.5x</span>
+            </div>
+            <p class="zoom-help">Límites: 1x muestra más terreno, 2.5x acerca más al personaje.</p>
 
             <div id="world-password-group" class="hidden">
                 <label for="world-password">Contraseña del mundo</label>
@@ -67,8 +75,16 @@
                 </select>
             </fieldset>
 
-            <button type="submit">Entrar al mundo</button>
+            <button class="enter-world-btn" type="submit">Entrar al mundo →</button>
         </form>
+        <section class="world-preview" aria-live="polite">
+            <div class="preview-heading"><strong>Vista previa del mundo</strong><span id="preview-type-chip">Mundo</span></div>
+            <div id="map-preview-art" class="map-preview-art"><img id="map-preview-image" alt="Vista previa del mapa"></div>
+            <div class="world-details"><div><h2 id="preview-map-name">Selecciona un mapa</h2><p id="preview-description">La descripción del mundo aparecerá aquí.</p></div><ul><li id="preview-zone">Zona inicial</li><li id="preview-difficulty">Dificultad</li><li id="preview-world-type">Tipo</li></ul></div>
+            <div id="map-preview-list" class="map-preview-list" aria-label="Mapas disponibles"></div>
+            <p class="world-note">Este mundo será compartido con otros jugadores. Puedes cambiar los ajustes más tarde.</p>
+        </section>
+        </div>
 
         <p id="connection-message" class="status">Sin conexión</p>
     </section>
@@ -90,7 +106,7 @@
         <div class="game-layout">
             <div id="canvas-wrapper" class="canvas-wrapper">
                 <canvas id="game" width="1200" height="800"></canvas>
-                <div class="health-display" aria-label="Vida del jugador">
+                <!-- <div class="health-display" aria-label="Vida del jugador">
                     <span>Vida</span>
                     <div class="health-bar">
                         <div id="health-fill" class="health-fill"></div>
@@ -108,6 +124,48 @@
                     <div class="progression-row">
                         <span id="xp-value">XP 0 / 30</span>
                         <span id="kills-value">0 bajas</span>
+                    </div>
+                </div> -->
+                <div class="player-hud" aria-label="Estado del jugador">
+                    <!-- Fila superior: Nivel, Stats de combate y Bajas -->
+                    <div class="hud-header">
+                        <div class="hud-level-badge">
+                            <span id="level-value">Nivel 1</span>
+                        </div>
+                        <div class="hud-stats-row">
+                            <span id="combat-stats">Ataque 2 | Bolas 1</span>
+                            <span class="hud-divider">•</span>
+                            <span id="kills-value">0 bajas</span>
+                        </div>
+                    </div>
+
+                    <!-- Barra de Vida (HP) -->
+                    <div class="hud-bar-container">
+                        <div class="hud-bar-meta">
+                            <span class="hud-bar-label hp-label">Vida</span>
+                            <strong id="health-value" class="hud-bar-numbers">100 / 100</strong>
+                        </div>
+                        <div class="hud-progress-track hp-track">
+                            <div id="health-fill" class="health-fill"></div>
+                        </div>
+                    </div>
+
+                    <!-- Barra de Experiencia (XP) -->
+                    <div class="hud-bar-container">
+                        <div class="hud-bar-meta">
+                            <span class="hud-bar-label xp-label">XP</span>
+                            <span id="xp-value" class="hud-bar-numbers">XP 0 / 30</span>
+                        </div>
+                        <div class="hud-progress-track xp-track">
+                            <div id="xp-fill" class="xp-fill"></div>
+                        </div>
+                    </div>
+                    <div class="hud-bar-container">
+                        <div class="hud-bar-meta">
+                            <span class="hud-bar-label stamina-label">Carrera</span>
+                            <span id="stamina-value" class="hud-bar-numbers">100 / 100</span>
+                        </div>
+                        <div class="hud-progress-track stamina-track"><div id="stamina-fill" class="stamina-fill"></div></div>
                     </div>
                 </div>
                 <div id="danger-message" class="danger-message hidden">Has caído. Volviendo al mundo...</div>
@@ -130,6 +188,13 @@
                 </div>
 
                 <button id="fire-button" class="fire-button" type="button" aria-label="Disparar">●</button>
+                <button id="sprint-button" class="sprint-button" type="button" aria-label="Correr">CORRER</button>
+                <div id="npc-panel" class="npc-panel hidden" role="dialog" aria-modal="true" aria-labelledby="npc-name">
+                    <button id="close-npc-btn" class="close-npc-btn" type="button" aria-label="Cerrar">&times;</button>
+                    <img id="npc-portrait" class="npc-portrait" src="/maps/sprite_1_0.png" alt="Retrato del NPC">
+                    <h2 id="npc-name">NPC</h2><p id="npc-message"></p><p id="npc-history" class="npc-history"></p><p id="npc-trust" class="npc-trust"></p>
+                    <div class="npc-actions"><button id="npc-talk-btn" type="button">Hablar</button><button id="npc-follow-btn" type="button">Pedir que me siga</button><button id="npc-decline-btn" type="button">No por ahora</button></div>
+                </div>
             </div>
 
             <aside id="chat-sidebar" class="chat">
