@@ -988,3 +988,86 @@ select#map-select {
 label#map-info-select {
     display: none;
 }
+
+/* --- NPC: botón "Espera aquí" --- */
+.npc-actions button.npc-stop { background: #7c4a1e; border-color: rgba(252, 211, 77, .6); color: #fff7e0; }
+
+/* --- Subida de nivel: opciones dinámicas y aviso de desbloqueo --- */
+.level-up-options { grid-template-columns: 1fr; }
+.level-up-options button { display: flex; flex-direction: column; align-items: center; gap: 3px; }
+.level-up-options button strong { font-size: 14px; }
+.level-up-options button span { font-size: 12px; color: #d9c9a6; }
+.level-up-unlock { margin: 0 0 10px !important; padding: 8px 10px; border-radius: 8px; background: rgba(168, 85, 247, .18); border: 1px solid rgba(216, 180, 254, .45); color: #f3e8ff !important; font-weight: 700; }
+
+/* --- Barra de disparos --- */
+.weapon-bar {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    z-index: 22;
+    display: flex;
+    gap: 8px;
+    transform: translateX(-50%);
+    pointer-events: auto;
+    user-select: none;
+    -webkit-user-select: none;
+}
+
+.weapon-slot {
+    position: relative;
+    display: grid;
+    grid-template-columns: auto auto;
+    grid-template-rows: auto auto;
+    align-items: center;
+    column-gap: 6px;
+    min-width: 108px;
+    padding: 6px 10px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, .14);
+    border-radius: 10px;
+    background: rgba(14, 18, 26, .72);
+    color: #e2e8f0;
+    text-align: left;
+    touch-action: manipulation;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+}
+
+.weapon-slot.active { border-color: #f2ca79; background: rgba(66, 48, 18, .85); box-shadow: 0 0 0 1px rgba(242, 202, 121, .35), 0 6px 16px rgba(0, 0, 0, .35); }
+.weapon-slot.locked { opacity: .5; cursor: default; filter: grayscale(.6); }
+.weapon-icon { grid-row: 1 / 3; font-size: 20px; line-height: 1; }
+.weapon-name { font-size: 12px; font-weight: 700; }
+.weapon-rank { font-size: 11px; color: #c7cfdd; }
+.weapon-slot.active .weapon-rank { color: #f2ca79; }
+
+/* Recarga: barra que se vacía durante el tiempo de espera del disparo */
+.weapon-cooldown { position: absolute; left: 0; bottom: 0; height: 3px; width: 0; background: #f2ca79; }
+.weapon-cooldown.running { animation: weapon-cooldown var(--cooldown, 1s) linear forwards; }
+@keyframes weapon-cooldown { from { width: 100%; } to { width: 0; } }
+
+/* Móvil: columna compacta a la derecha, encima del botón de correr */
+body.is-touch .weapon-bar {
+    left: auto;
+    right: 22px;
+    bottom: 184px;
+    flex-direction: column;
+    transform: none;
+}
+
+body.is-touch .weapon-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    width: 56px;
+    min-width: 0;
+    height: 56px;
+    padding: 4px;
+    border-radius: 50%;
+    text-align: center;
+}
+
+body.is-touch .weapon-name { display: none; }
+body.is-touch .weapon-icon { font-size: 18px; }
+body.is-touch .weapon-rank { font-size: 10px; }

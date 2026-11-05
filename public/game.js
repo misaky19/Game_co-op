@@ -31,7 +31,9 @@ const killsValue = document.getElementById("kills-value");
 const dangerMessage = document.getElementById("danger-message");
 const levelUpPanel = document.getElementById("level-up-panel");
 const levelUpMessage = document.getElementById("level-up-message");
-const levelUpButtons = document.querySelectorAll("[data-reward]");
+const levelUpOptions = document.getElementById("level-up-options");
+const levelUpUnlock = document.getElementById("level-up-unlock");
+const weaponBar = document.getElementById("weapon-bar");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const chatMessages = document.getElementById("chat-messages");
@@ -95,6 +97,8 @@ const players = new Map();
 const enemies = new Map();
 const npcs = new Map();
 const projectiles = new Map();
+const zones = new Map();    // runas colocadas (se dibujan según su tiempo de servidor)
+const effects = new Map();  // explosiones
 
 let localHealth = 100;
 let localMaxHealth = 100;
@@ -109,10 +113,19 @@ let localProgression = {
     xp: 0,
     xpToNext: 30,
     kills: 0,
-    damage: 2,
-    projectileCount: 1,
-    pendingLevelUps: 0
+    weapon: "orb",
+    weaponRanks: { orb: 1 },
+    pendingLevelUps: 0,
+    rewardOptions: []
 };
+
+// Tipos de disparo (llegan en "welcome"); valores por defecto hasta entonces.
+let weaponList = [
+    { id: "orb", name: "Bolitas", icon: "●", unlockLevel: 1, maxRank: 8, cooldownMs: 260, range: null }
+];
+const weaponCooldownUntil = {};
+let lastUnlockedText = "";
+let renderedRewardKey = "";
 
 // Estado predicho del jugador propio. x/y es la simulación; renderX/renderY
 // es lo que se dibuja (interpolado entre pasos + corrección suavizada).
@@ -334,13 +347,15 @@ function initMobileDetection() {
         window.matchMedia('(pointer: coarse)').matches ||
         window.matchMedia('(max-width: 768px)').matches;
 
-    if (isTouchDevice) {
+    const enableTouch = () => {
         document.body.classList.add("is-touch");
-    }
+        const hint = document.getElementById("controls-hint");
+        if (hint) hint.textContent = "Joystick para moverte · Botón rojo para disparar · Toca un disparo para cambiarlo";
+    };
 
-    window.addEventListener("touchstart", () => {
-        document.body.classList.add("is-touch");
-    }, { once: true, passive: true });
+    if (isTouchDevice) enableTouch();
+
+    window.addEventListener("touchstart", enableTouch, { once: true, passive: true });
 }
 
 initMobileDetection();
@@ -358,11 +373,19 @@ if (closeChatBtn) {
     });
 }
 
-for (const button of levelUpButtons) {
-    button.addEventListener("click", () => {
-        sendLevelChoice(button.dataset.reward);
-    });
-}
+// Los botones de recompensa se crean dinámicamente (renderLevelUpOptions).
+levelUpOptions.addEventListener("click", event => {
+    const button = event.target.closest("[data-reward]");
+    if (button) sendLevelChoice(button.dataset.reward);
+});
+
+weaponBar.addEventListener("pointerdown", event => {
+    const button = event.target.closest("[data-weapon]");
+    if (!button) return;
+    event.preventDefault();
+    event.stopPropagation();
+    selectWeapon(button.dataset.weapon);
+});
 
 // Inicialización de Controles Táctiles (Joystick)
 function initJoystick() {
@@ -490,14 +513,27 @@ function initJoystick() {
 
 initJoystick();
 
-function sendShoot(direction) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+function getWeaponInfo(id) {
+    return weaponList.find(weapon => weapon.id === id) || weaponList[0];
+}
 
-    socket.send(JSON.stringify({
-        type: "shoot",
-        dx: direction.dx,
-        dy: direction.dy
-    }));
+// Dispara el arma seleccionada. target es el punto del mundo apuntado
+// (lo usa la runa para colocarse ahí).
+function sendShoot(direction, target = null) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || localHealth <= 0) return;
+
+    const weapon = getWeaponInfo(localProgression.weapon);
+    const now = performance.now();
+    if (now < (weaponCooldownUntil[weapon.id] || 0)) return;
+    weaponCooldownUntil[weapon.id] = now + weapon.cooldownMs;
+    showWeaponCooldown(weapon);
+
+    const message = { type: "shoot", dx: direction.dx, dy: direction.dy };
+    if (target) {
+        message.tx = Math.round(target.x);
+        message.ty = Math.round(target.y);
+    }
+    socket.send(JSON.stringify(message));
 }
 
 function sendLevelChoice(reward) {
@@ -509,7 +545,24 @@ function sendLevelChoice(reward) {
     }));
 }
 
-function getNearestEnemyDirection() {
+function selectWeapon(weaponId) {
+    if (!localProgression.weaponRanks[weaponId] || localProgression.weapon === weaponId) return;
+    localProgression.weapon = weaponId;
+    weaponSelectedAt = performance.now();
+    updateProgressionDisplay();
+    if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "select_weapon", weapon: weaponId }));
+    }
+}
+
+function cycleWeapon() {
+    const unlocked = weaponList.filter(weapon => localProgression.weaponRanks[weapon.id]);
+    if (unlocked.length < 2) return;
+    const index = unlocked.findIndex(weapon => weapon.id === localProgression.weapon);
+    selectWeapon(unlocked[(index + 1) % unlocked.length].id);
+}
+
+function getNearestEnemy() {
     let nearestEnemy = null;
     let nearestDistance = Infinity;
 
@@ -525,23 +578,46 @@ function getNearestEnemyDirection() {
         }
     }
 
-    if (!nearestEnemy) return null;
+    return nearestEnemy ? { enemy: nearestEnemy, distance: nearestDistance } : null;
+}
 
-    const dx = nearestEnemy.renderX - localPlayer.renderX;
-    const dy = nearestEnemy.renderY - localPlayer.renderY;
-    const length = Math.hypot(dx, dy);
+const FACING_VECTORS = {
+    up: { dx: 0, dy: -1 },
+    down: { dx: 0, dy: 1 },
+    left: { dx: -1, dy: 0 },
+    right: { dx: 1, dy: 0 }
+};
 
-    return length > 0 ? { dx: dx / length, dy: dy / length } : null;
+// Botón de disparo táctil: apunta al enemigo más cercano o, si no hay,
+// hacia donde mira el personaje. La runa se coloca sobre el enemigo si está
+// a su alcance, o delante del jugador.
+function shootFromTouch() {
+    const weapon = getWeaponInfo(localProgression.weapon);
+    const nearest = getNearestEnemy();
+    let direction = FACING_VECTORS[localPlayer.direction] || FACING_VECTORS.down;
+    let target = null;
+
+    if (nearest && nearest.distance > 1) {
+        direction = {
+            dx: (nearest.enemy.renderX - localPlayer.renderX) / nearest.distance,
+            dy: (nearest.enemy.renderY - localPlayer.renderY) / nearest.distance
+        };
+    }
+
+    if (weapon.range) {
+        target = nearest && nearest.distance <= weapon.range * 1.25
+            ? { x: nearest.enemy.renderX, y: nearest.enemy.renderY }
+            : { x: localPlayer.renderX + direction.dx * 60, y: localPlayer.renderY + direction.dy * 60 };
+    }
+
+    sendShoot(direction, target);
 }
 
 fireButton.addEventListener("pointerdown", event => {
     event.preventDefault();
     event.stopPropagation();
 
-    if (document.body.classList.contains("is-touch")) {
-        const direction = getNearestEnemyDirection();
-        if (direction) sendShoot(direction);
-    }
+    if (document.body.classList.contains("is-touch")) shootFromTouch();
 });
 
 canvas.addEventListener("mousedown", event => {
@@ -566,7 +642,7 @@ canvas.addEventListener("mousedown", event => {
     if (length < 1) return;
 
     mouseAim = { dx: dx / length, dy: dy / length };
-    sendShoot(mouseAim);
+    sendShoot(mouseAim, { x: targetX, y: targetY });
 });
 
 canvas.addEventListener("pointerup", event => {
@@ -576,6 +652,24 @@ canvas.addEventListener("pointerup", event => {
     const targetY = ((event.clientY - rect.top) * canvas.height / rect.height - currentCamera.y) / currentCamera.zoom;
     const clickedNpc = getNpcAt(targetX, targetY);
     if (clickedNpc) requestNpcInteraction(clickedNpc.id);
+});
+
+// Teclas 1-3 eligen disparo; Q pasa al siguiente.
+window.addEventListener("keydown", event => {
+    const target = event.target;
+    if (target instanceof HTMLElement && (target.matches("input, textarea, select") || target.isContentEditable)) return;
+    if (gameScreen.classList.contains("hidden") || event.repeat) return;
+
+    const key = event.key.toLowerCase();
+    if (key === "q") {
+        cycleWeapon();
+        return;
+    }
+
+    const index = Number(key) - 1;
+    if (Number.isInteger(index) && index >= 0 && index < weaponList.length) {
+        selectWeapon(weaponList[index].id);
+    }
 });
 
 worldModeInput.addEventListener("change", () => {
@@ -685,7 +779,10 @@ if (npcTalkBtn) npcTalkBtn.addEventListener("click", () => {
     sendNpcAction("npc_talk");
     showNpcDetails(activeNpcDetails);
 });
-if (npcFollowBtn) npcFollowBtn.addEventListener("click", () => sendNpcAction("npc_follow"));
+// El mismo botón sirve para pedir que te siga y para que se detenga.
+if (npcFollowBtn) npcFollowBtn.addEventListener("click", () => {
+    sendNpcAction(activeNpcDetails?.following ? "npc_stop" : "npc_follow");
+});
 if (npcDeclineBtn) npcDeclineBtn.addEventListener("click", () => npcPanel.classList.add("hidden"));
 if (sprintButton) {
     const setSprintTouch = active => { sprintTouchActive = active; sprintButton.classList.toggle("active", active); };
@@ -761,6 +858,7 @@ function handleServerMessage(message) {
         if (message.physics) physics = { ...physics, ...message.physics };
         if (message.enemyTypes) enemyTypeInfo = message.enemyTypes;
         if (message.tickRate) net.snapshotIntervalMs = 1000 / message.tickRate;
+        if (Array.isArray(message.weapons) && message.weapons.length) weaponList = message.weapons;
 
         setCurrentMap(message.map);
         if (message.you) resetLocalPlayer(message.you);
@@ -786,6 +884,8 @@ function handleServerMessage(message) {
         enemies.clear();
         npcs.clear();
         projectiles.clear();
+        zones.clear();
+        effects.clear();
         if (message.you) resetLocalPlayer(message.you);
         return;
     }
@@ -796,6 +896,8 @@ function handleServerMessage(message) {
         updateEnemiesFromServer(message.enemies || [], message.t);
         updateNpcsFromServer(message.npcs || [], message.t);
         updateProjectilesFromServer(message.projectiles || [], message.t);
+        updateTimedEntities(zones, message.zones || [], message.t);
+        updateTimedEntities(effects, message.effects || [], message.t);
         if (message.you) updateOwnState(message.you);
         return;
     }
@@ -806,9 +908,15 @@ function handleServerMessage(message) {
     }
 
     if (message.type === "level_up") {
-        localProgression.level = message.level || localProgression.level;
-        localProgression.pendingLevelUps = message.pendingLevelUps || localProgression.pendingLevelUps;
-        updateProgressionDisplay();
+        if (Array.isArray(message.unlocked) && message.unlocked.length) {
+            lastUnlockedText = message.unlocked
+                .map(weapon => `¡Nuevo disparo: ${weapon.icon} ${weapon.name}! Elígelo en la barra de disparos.`)
+                .join(" ");
+            for (const weapon of message.unlocked) {
+                addChatMessage({ system: true, text: `Has desbloqueado el disparo ${weapon.name}.` });
+            }
+        }
+        if (message.player) updateLocalProgression(message.player);
         return;
     }
 
@@ -989,8 +1097,24 @@ function updateNpcsFromServer(serverNpcs, time) {
 
 function updateProjectilesFromServer(serverProjectiles, time) {
     syncEntities(projectiles, serverProjectiles, time, (projectile, data) => {
-        projectile.color = data.n ? "#71d7ff" : "#f9d65c";
+        projectile.kind = data.k === "b" ? "burst" : data.n ? "npc" : "orb";
     });
+}
+
+// Runas y explosiones no se mueven: llevan su hora de creación en tiempo de
+// servidor y se dibujan cuando el tiempo de dibujo (interpolado) llega a ella,
+// para que coincidan con los proyectiles. Se guardan hasta terminar su animación.
+function updateTimedEntities(collection, serverEntities, time) {
+    const receivedIds = new Set();
+    for (const data of serverEntities) {
+        receivedIds.add(data.i);
+        if (!collection.has(data.i)) collection.set(data.i, { ...data });
+    }
+    // Si el servidor la quita antes de tiempo (p. ej. runa sustituida por
+    // otra), deja de dibujarse cuando el tiempo de dibujo llegue a ese momento.
+    for (const [id, entity] of collection) {
+        if (!receivedIds.has(id) && !entity.removedAt) entity.removedAt = time;
+    }
 }
 
 function showNpcDetails(npc) {
@@ -1003,14 +1127,23 @@ function showNpcDetails(npc) {
     npcDialogueIndex = Math.min(npcDialogueIndex, Math.max(0, dialogue.length - 1));
     npcMessage.textContent = dialogue[npcDialogueIndex] || "No tiene nada que decir ahora.";
     npcHistory.textContent = npc.history || "";
-    npcTrust.textContent = npc.following ? "Te acompaña y luchará contigo." : `Confianza: ${npc.trust} / ${npc.requiredTrust}. Habla de nuevo para ganarla.`;
+    if (npc.following) {
+        npcTrust.textContent = "Te acompaña y luchará contigo. Puedes pedirle que espere aquí.";
+    } else if (npc.followingOther) {
+        npcTrust.textContent = "Ahora mismo acompaña a otro jugador.";
+    } else if (npc.trust >= npc.requiredTrust) {
+        npcTrust.textContent = "Confía en ti: puedes pedirle que te siga.";
+    } else {
+        npcTrust.textContent = `Confianza: ${npc.trust} / ${npc.requiredTrust}. Habla de nuevo para ganarla.`;
+    }
     if (npcTalkBtn) {
         npcTalkBtn.disabled = npcDialogueIndex >= dialogue.length - 1;
         npcTalkBtn.textContent = npcDialogueIndex >= dialogue.length - 1 ? "Fin del diálogo" : "Hablar";
     }
     if (npcFollowBtn) {
-        npcFollowBtn.disabled = Boolean(npc.following) || npc.trust < npc.requiredTrust;
-        npcFollowBtn.textContent = npc.following ? "Te está siguiendo" : "Pedir que me siga";
+        npcFollowBtn.disabled = !npc.following && (npc.followingOther || npc.trust < npc.requiredTrust);
+        npcFollowBtn.textContent = npc.following ? "Espera aquí" : "Pedir que me siga";
+        npcFollowBtn.classList.toggle("npc-stop", Boolean(npc.following));
     }
     npcPanel.classList.remove("hidden");
 }
@@ -1404,17 +1537,26 @@ function updateHealthDisplay() {
     dangerMessage.classList.toggle("hidden", localHealth > 0);
 }
 
+let weaponSelectedAt = 0;
+let renderedWeaponBarKey = "";
+
 function updateLocalProgression(player) {
+    // Tras elegir un disparo, el servidor tarda un instante en confirmarlo:
+    // no deshacemos la elección local mientras tanto.
+    const keepLocalWeapon = performance.now() - weaponSelectedAt < 600;
+
     localProgression = {
         level: player.level ?? localProgression.level,
         xp: player.xp ?? localProgression.xp,
         xpToNext: player.xpToNext ?? localProgression.xpToNext,
         kills: player.kills ?? localProgression.kills,
-        damage: player.damage ?? localProgression.damage,
-        projectileCount: player.projectileCount ?? localProgression.projectileCount,
-        pendingLevelUps: player.pendingLevelUps ?? localProgression.pendingLevelUps
+        weapon: keepLocalWeapon ? localProgression.weapon : player.weapon ?? localProgression.weapon,
+        weaponRanks: player.weaponRanks ?? localProgression.weaponRanks,
+        pendingLevelUps: player.pendingLevelUps ?? localProgression.pendingLevelUps,
+        rewardOptions: player.rewardOptions ?? []
     };
 
+    if (!localProgression.weaponRanks[localProgression.weapon]) localProgression.weapon = "orb";
     updateProgressionDisplay();
 }
 
@@ -1422,20 +1564,100 @@ function updateProgressionDisplay() {
     const xpToNext = Math.max(1, localProgression.xpToNext);
     const xpPercent = Math.max(0, Math.min(100, localProgression.xp / xpToNext * 100));
     const pending = localProgression.pendingLevelUps;
+    const weapon = getWeaponInfo(localProgression.weapon);
+    const rank = localProgression.weaponRanks[weapon.id] || 1;
 
     levelValue.textContent = `Nivel ${localProgression.level}`;
-    combatStats.textContent = `Ataque ${localProgression.damage} | Bolas ${localProgression.projectileCount}`;
+    combatStats.textContent = `${weapon.icon} ${weapon.name} Nv ${rank}`;
     xpFill.style.width = `${xpPercent}%`;
     xpValue.textContent = `XP ${localProgression.xp} / ${xpToNext}`;
     killsValue.textContent = `${localProgression.kills} ${localProgression.kills === 1 ? "baja" : "bajas"}`;
+    fireButton.textContent = weapon.icon;
     levelUpPanel.classList.toggle("hidden", pending <= 0);
 
     if (pending > 0) {
         levelUpMessage.textContent = pending === 1
             ? "Elige una recompensa."
             : `Elige una recompensa. Quedan ${pending}.`;
+        levelUpUnlock.textContent = lastUnlockedText;
+        levelUpUnlock.classList.toggle("hidden", !lastUnlockedText);
+        renderLevelUpOptions();
+    } else {
+        lastUnlockedText = "";
+        renderedRewardKey = "";
     }
+
+    renderWeaponBar();
 }
+
+// Solo se reconstruyen los botones cuando cambian las opciones (este código
+// se ejecuta con cada estado del servidor, 20 veces por segundo).
+function renderLevelUpOptions() {
+    const options = localProgression.rewardOptions || [];
+    const key = options.map(option => `${option.id}|${option.label}|${option.detail}`).join(";");
+    if (key === renderedRewardKey) return;
+    renderedRewardKey = key;
+
+    levelUpOptions.replaceChildren(...options.map(option => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.reward = option.id;
+        const label = document.createElement("strong");
+        label.textContent = option.label;
+        const detail = document.createElement("span");
+        detail.textContent = option.detail;
+        button.append(label, detail);
+        return button;
+    }));
+}
+
+function renderWeaponBar() {
+    const key = weaponList
+        .map(weapon => `${weapon.id}:${localProgression.weaponRanks[weapon.id] || 0}`)
+        .join(",") + `|${localProgression.weapon}|${localProgression.level}`;
+    if (key === renderedWeaponBarKey) return;
+    renderedWeaponBarKey = key;
+
+    weaponBar.replaceChildren(...weaponList.map((weapon, index) => {
+        const rank = localProgression.weaponRanks[weapon.id];
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.weapon = weapon.id;
+        button.className = "weapon-slot";
+        button.classList.toggle("active", weapon.id === localProgression.weapon);
+        button.classList.toggle("locked", !rank);
+        button.disabled = !rank;
+        button.title = rank
+            ? `${weapon.name} (tecla ${index + 1})`
+            : `${weapon.name}: se desbloquea en el nivel ${weapon.unlockLevel}`;
+
+        const icon = document.createElement("span");
+        icon.className = "weapon-icon";
+        icon.textContent = rank ? weapon.icon : "🔒";
+        const name = document.createElement("span");
+        name.className = "weapon-name";
+        name.textContent = weapon.name;
+        const level = document.createElement("span");
+        level.className = "weapon-rank";
+        level.textContent = rank ? `Nv ${rank}` : `Nivel ${weapon.unlockLevel}`;
+        const cooldown = document.createElement("span");
+        cooldown.className = "weapon-cooldown";
+
+        button.append(icon, name, level, cooldown);
+        return button;
+    }));
+}
+
+// Barra de recarga animada en el botón del disparo usado.
+function showWeaponCooldown(weapon) {
+    const slot = weaponBar.querySelector(`[data-weapon="${weapon.id}"] .weapon-cooldown`);
+    if (!slot || weapon.cooldownMs < 400) return;
+    slot.style.setProperty("--cooldown", `${weapon.cooldownMs}ms`);
+    slot.classList.remove("running");
+    void slot.offsetWidth;
+    slot.classList.add("running");
+}
+
 
 function getInput() {
     let dx = 0;
@@ -1496,6 +1718,9 @@ function draw() {
 
     drawWorld();
 
+    const renderTime = getRenderTime();
+    drawZones(renderTime);
+
     for (const enemy of enemies.values()) {
         drawEnemy(enemy);
     }
@@ -1504,6 +1729,8 @@ function draw() {
     for (const projectile of projectiles.values()) {
         drawProjectile(projectile);
     }
+
+    drawEffects(renderTime);
 
     const orderedPlayers = Array.from(players.values())
         .sort((a, b) => {
@@ -1699,15 +1926,114 @@ function drawEnemy(enemy) {
     ctx.fillStyle = "#ffffff";
     ctx.fillText(healthText, x, y - radius - 8);
 }
+const PROJECTILE_STYLES = {
+    orb: { radius: 2.2, core: "#fff6c9", glow: "rgba(249, 214, 92, 0.45)", glowRadius: 4 },
+    npc: { radius: 2.2, core: "#d6f4ff", glow: "rgba(113, 215, 255, 0.45)", glowRadius: 4 },
+    burst: { radius: 3.2, core: "#ffd1a1", glow: "rgba(255, 122, 69, 0.55)", glowRadius: 6 }
+};
+
 function drawProjectile(projectile) {
-    ctx.fillStyle = projectile.color || "#f8d66d";
+    const style = PROJECTILE_STYLES[projectile.kind] || PROJECTILE_STYLES.orb;
+    const x = projectile.renderX;
+    const y = projectile.renderY;
+
+    ctx.fillStyle = style.glow;
     ctx.beginPath();
-    ctx.arc(projectile.renderX, projectile.renderY, 5, 0, Math.PI * 2);
+    ctx.arc(x, y, style.glowRadius, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.strokeStyle = "rgba(255, 238, 158, 0.55)";
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    ctx.fillStyle = style.core;
+    ctx.beginPath();
+    ctx.arc(x, y, style.radius, 0, Math.PI * 2);
+    ctx.fill();
+}
+
+// Runas: círculo en el suelo que aparece al colocarse, se activa (armAt) y
+// lanza un pulso visible cada pulseMs.
+function drawZones(renderTime) {
+    for (const [id, zone] of zones) {
+        if (renderTime > zone.e + 200 || (zone.removedAt && renderTime > zone.removedAt)) {
+            zones.delete(id);
+            continue;
+        }
+        if (renderTime < zone.t) continue;
+
+        const armed = renderTime >= zone.a;
+        const appear = Math.min(1, (renderTime - zone.t) / Math.max(1, zone.a - zone.t));
+        const fadeOut = Math.max(0, Math.min(1, (zone.e + 200 - renderTime) / 300));
+        const radius = zone.r * (armed ? 1 : 0.4 + appear * 0.6);
+
+        ctx.save();
+        ctx.globalAlpha = fadeOut;
+        ctx.fillStyle = armed ? "rgba(168, 85, 247, 0.18)" : "rgba(168, 85, 247, 0.08)";
+        ctx.beginPath();
+        ctx.arc(zone.x, zone.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = "rgba(216, 180, 254, 0.85)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash(armed ? [] : [3, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Símbolo central que gira lentamente.
+        ctx.translate(zone.x, zone.y);
+        ctx.rotate((renderTime - zone.t) / 900);
+        ctx.strokeStyle = "rgba(233, 213, 255, 0.9)";
+        ctx.beginPath();
+        for (let point = 0; point < 4; point++) {
+            const angle = point * Math.PI / 2;
+            ctx.moveTo(0, 0);
+            ctx.lineTo(Math.cos(angle) * 5, Math.sin(angle) * 5);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        if (armed && zone.p > 0) {
+            const sincePulse = (renderTime - zone.a) % zone.p;
+            const progress = sincePulse / Math.min(350, zone.p);
+            if (progress < 1) {
+                ctx.save();
+                ctx.globalAlpha = (1 - progress) * fadeOut;
+                ctx.strokeStyle = "#e9d5ff";
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.arc(zone.x, zone.y, zone.r * (0.3 + progress * 0.7), 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+            }
+        }
+    }
+}
+
+const EFFECT_DURATION_MS = 420;
+
+function drawEffects(renderTime) {
+    for (const [id, effect] of effects) {
+        const age = renderTime - effect.t;
+        if (age > EFFECT_DURATION_MS) {
+            effects.delete(id);
+            continue;
+        }
+        if (age < 0) continue;
+
+        const progress = age / EFFECT_DURATION_MS;
+        const radius = effect.r * (0.35 + 0.65 * Math.sqrt(progress));
+        ctx.save();
+        ctx.globalAlpha = 1 - progress;
+        ctx.fillStyle = "rgba(255, 140, 60, 0.35)";
+        ctx.beginPath();
+        ctx.arc(effect.x, effect.y, radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#ffd29a";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = "rgba(255, 246, 220, 0.8)";
+        ctx.beginPath();
+        ctx.arc(effect.x, effect.y, Math.max(1, effect.r * 0.25 * (1 - progress)), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+    }
 }
 
 function drawWorld() {

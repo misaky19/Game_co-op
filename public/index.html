@@ -173,13 +173,13 @@
                 <!-- Joystick Táctil para Móviles -->
                 <div id="level-up-panel" class="level-up-panel hidden" role="dialog" aria-modal="true" aria-labelledby="level-up-title">
                     <h2 id="level-up-title">Subiste de nivel</h2>
+                    <p id="level-up-unlock" class="level-up-unlock hidden"></p>
                     <p id="level-up-message">Elige una recompensa.</p>
-                    <div class="level-up-options">
-                        <button type="button" data-reward="health">+20 vida</button>
-                        <button type="button" data-reward="attack">+1 ataque</button>
-                        <button type="button" data-reward="projectiles">+1 bola</button>
-                    </div>
+                    <div id="level-up-options" class="level-up-options"></div>
                 </div>
+
+                <!-- Barra de disparos: elige qué disparo usar (teclas 1-3 o Q) -->
+                <div id="weapon-bar" class="weapon-bar" aria-label="Tipo de disparo"></div>
 
                 <div id="joystick-container" class="joystick-container">
                     <div id="joystick-base" class="joystick-base">
@@ -217,7 +217,7 @@
         </div>
 
         <footer class="controls">
-            <span id="controls-hint">WASD / Flechas / Joystick táctil para moverte</span>
+            <span id="controls-hint">WASD / Flechas para moverte · Clic para disparar · 1-3 o Q para cambiar de disparo · E para hablar</span>
             <span id="player-name-display"></span>
         </footer>
     </section>

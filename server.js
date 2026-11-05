@@ -42,20 +42,67 @@ const NPC_DEFAULTS = {
 };
 
 const PROJECTILE = {
-    radius: 5,
+    radius: 3,
     speed: 430,
-    lifetimeMs: 1400,
-    cooldownMs: 260
+    lifetimeMs: 1400
 };
 
 const PROGRESSION = {
     baseXpToNext: 30,
     xpGrowth: 18,
-    healthPerLevel: 20,
-    attackPerLevel: 1,
-    baseDamage: 2,
-    baseProjectiles: 1
+    healthPerLevel: 20
 };
+
+// Tipos de disparo. Cada uno se desbloquea en un nivel y tiene su propio
+// rango de mejora (rank) que el jugador sube al elegir recompensas.
+// stats(rank) calcula los valores del disparo para ese rango.
+const WEAPONS = {
+    orb: {
+        name: "Bolitas",
+        icon: "●",
+        unlockLevel: 1,
+        maxRank: 8,
+        cooldownMs: 260,
+        stats: rank => ({
+            damage: 2 + Math.floor((rank - 1) / 2),
+            count: Math.min(7, 1 + Math.floor(rank / 2))
+        }),
+        describe: stats => `${stats.damage} daño · ${stats.count} ${stats.count === 1 ? "bolita" : "bolitas"}`
+    },
+    rune: {
+        name: "Runa",
+        icon: "✦",
+        unlockLevel: 3,
+        maxRank: 6,
+        cooldownMs: 1600,
+        range: 170,          // distancia máxima a la que se puede colocar
+        maxActive: 2,        // runas activas a la vez por jugador
+        stats: rank => ({
+            damage: 1 + Math.floor(rank / 2),
+            radius: 38 + (rank - 1) * 7,
+            pulses: 6,
+            pulseMs: 500,
+            armMs: 350
+        }),
+        describe: stats => `${stats.damage} daño/pulso · radio ${stats.radius}`
+    },
+    burst: {
+        name: "Estallido",
+        icon: "✸",
+        unlockLevel: 5,
+        maxRank: 6,
+        cooldownMs: 850,
+        speed: 340,
+        lifetimeMs: 900,
+        stats: rank => ({
+            damage: 3 + (rank - 1),
+            radius: 34 + (rank - 1) * 6
+        }),
+        describe: stats => `${stats.damage} daño en área · radio ${stats.radius}`
+    }
+};
+const WEAPON_IDS = Object.keys(WEAPONS);
+const EFFECT_LIFETIME_MS = 900;
 
 // Movimiento por pasos fijos: cliente y servidor ejecutan exactamente la misma
 // simulación (stepPlayer) con pasos de MOVE_STEP_MS, lo que permite que el
@@ -723,6 +770,8 @@ function createMapStates() {
             enemies: new Map(),
             npcs: new Map(),
             projectiles: new Map(),
+            zones: new Map(),     // runas colocadas
+            effects: new Map(),   // explosiones (solo visuales)
             entitiesInitialized: false
         }
     ]));
@@ -1008,11 +1057,53 @@ function publicPlayer(player) {
         xp: player.xp,
         xpToNext: getXpToNextLevel(player.level),
         kills: player.kills,
-        damage: player.damage,
-        projectileCount: player.projectileCount,
+        weapon: player.weapon,
+        weaponRanks: player.weaponRanks,
         pendingLevelUps: player.pendingLevelUps,
+        // Las opciones de recompensa solo hacen falta mientras haya niveles por elegir.
+        rewardOptions: player.pendingLevelUps > 0 ? getRewardOptions(player) : undefined,
         maxStamina: SPRINT.maxStamina
     };
+}
+
+// Lista de armas para el cliente (barra de disparos), enviada en "welcome".
+function publicWeapons() {
+    return WEAPON_IDS.map(id => ({
+        id,
+        name: WEAPONS[id].name,
+        icon: WEAPONS[id].icon,
+        unlockLevel: WEAPONS[id].unlockLevel,
+        maxRank: WEAPONS[id].maxRank,
+        cooldownMs: WEAPONS[id].cooldownMs,
+        range: WEAPONS[id].range || null
+    }));
+}
+
+function getWeaponStats(id, rank) {
+    return WEAPONS[id].stats(Math.max(1, rank || 1));
+}
+
+// Recompensas disponibles al subir de nivel: vida o potenciar un disparo
+// ya desbloqueado (que no esté al máximo).
+function getRewardOptions(player) {
+    const options = [{
+        id: "health",
+        label: `+${PROGRESSION.healthPerLevel} vida máxima`,
+        detail: `${player.maxHealth} → ${player.maxHealth + PROGRESSION.healthPerLevel}`
+    }];
+
+    for (const id of WEAPON_IDS) {
+        const rank = player.weaponRanks[id];
+        const weapon = WEAPONS[id];
+        if (!rank || rank >= weapon.maxRank) continue;
+        options.push({
+            id: `upgrade:${id}`,
+            label: `${weapon.icon} Potenciar ${weapon.name} (Nv ${rank + 1})`,
+            detail: weapon.describe(getWeaponStats(id, rank + 1))
+        });
+    }
+
+    return options;
 }
 
 // Versión reducida que reciben todos los jugadores del mapa (20 veces/s).
@@ -1060,8 +1151,32 @@ function publicProjectile(projectile) {
         x: roundCoord(projectile.x),
         y: roundCoord(projectile.y)
     };
-    if (projectile.fromNpc) result.n = 1;
+    if (projectile.kind === "npc") result.n = 1;
+    if (projectile.kind === "burst") result.k = "b";
     return result;
+}
+
+function publicZone(zone) {
+    return {
+        i: zone.id,
+        x: roundCoord(zone.x),
+        y: roundCoord(zone.y),
+        r: zone.radius,
+        t: zone.createdAt,
+        a: zone.armAt,
+        e: zone.expiresAt,
+        p: zone.pulseMs
+    };
+}
+
+function publicEffect(effect) {
+    return {
+        i: effect.id,
+        x: roundCoord(effect.x),
+        y: roundCoord(effect.y),
+        r: effect.radius,
+        t: effect.createdAt
+    };
 }
 
 function getXpToNextLevel(level) {
@@ -1072,33 +1187,44 @@ function getEnemyXpReward(enemy) {
     return Math.max(5, Math.round(enemy.type.health * 4 + enemy.type.damage));
 }
 
+// Suma experiencia; devuelve los niveles subidos y las armas desbloqueadas.
 function grantXp(player, amount) {
-    if (!player || amount <= 0) return false;
+    const result = { leveledUp: false, unlocked: [] };
+    if (!player || amount <= 0) return result;
 
     player.xp += amount;
     player.kills += 1;
 
-    let leveledUp = false;
     while (player.xp >= getXpToNextLevel(player.level)) {
         player.xp -= getXpToNextLevel(player.level);
         player.level += 1;
         player.pendingLevelUps += 1;
-        leveledUp = true;
+        result.leveledUp = true;
+
+        for (const id of WEAPON_IDS) {
+            if (!player.weaponRanks[id] && player.level >= WEAPONS[id].unlockLevel) {
+                player.weaponRanks[id] = 1;
+                result.unlocked.push({ id, name: WEAPONS[id].name, icon: WEAPONS[id].icon });
+            }
+        }
     }
 
-    return leveledUp;
+    return result;
 }
 
 function applyLevelReward(player, reward) {
-    if (!player || player.pendingLevelUps <= 0) return false;
+    if (!player || player.pendingLevelUps <= 0 || typeof reward !== "string") return false;
 
     if (reward === "health") {
         player.maxHealth += PROGRESSION.healthPerLevel;
         player.health = Math.min(player.maxHealth, player.health + PROGRESSION.healthPerLevel);
-    } else if (reward === "attack") {
-        player.damage += PROGRESSION.attackPerLevel;
-    } else if (reward === "projectiles") {
-        player.projectileCount += 1;
+    } else if (reward.startsWith("upgrade:")) {
+        const id = reward.slice("upgrade:".length);
+        if (!Object.hasOwn(WEAPONS, id)) return false;
+        const weapon = WEAPONS[id];
+        const rank = player.weaponRanks[id];
+        if (!rank || rank >= weapon.maxRank) return false;
+        player.weaponRanks[id] = rank + 1;
     } else {
         return false;
     }
@@ -1112,9 +1238,9 @@ function resetPlayerProgression(player) {
     player.level = 1;
     player.xp = 0;
     player.kills = 0;
-    player.damage = PROGRESSION.baseDamage;
-    player.projectileCount = PROGRESSION.baseProjectiles;
     player.pendingLevelUps = 0;
+    player.weapon = "orb";
+    player.weaponRanks = { orb: 1 };
 }
 
 function send(socket, payload) {
@@ -1177,7 +1303,9 @@ function broadcastMapState(world, mapId) {
         players: Array.from(mapState.players.values(), publicPlayerSummary),
         enemies: Array.from(mapState.enemies.values(), publicEnemy).filter(Boolean),
         npcs: Array.from(mapState.npcs.values(), publicNpc),
-        projectiles: Array.from(mapState.projectiles.values(), publicProjectile)
+        projectiles: Array.from(mapState.projectiles.values(), publicProjectile),
+        zones: Array.from(mapState.zones.values(), publicZone),
+        effects: Array.from(mapState.effects.values(), publicEffect)
     }).slice(0, -1);
 
     for (const player of mapState.players.values()) {
@@ -1512,82 +1640,116 @@ function movePlayerFollowers(fromMapState, toMapState, player, destination) {
     }
 }
 
+// Aplica daño a un enemigo y, si muere, da la experiencia a su dueño.
+function damageEnemy(mapState, enemy, amount, ownerId, now) {
+    if (enemy.health <= 0 || amount <= 0) return;
+    enemy.health -= amount;
+    if (enemy.health > 0) return;
+
+    enemy.health = 0;
+    enemy.respawnAt = enemy.summoned ? Infinity : now + enemy.type.respawnDelayMs;
+
+    const owner = mapState.players.get(ownerId);
+    if (!owner) return;
+
+    const { leveledUp, unlocked } = grantXp(owner, getEnemyXpReward(enemy));
+    if (leveledUp) {
+        send(owner.socket, {
+            type: "level_up",
+            level: owner.level,
+            unlocked,
+            player: publicPlayer(owner)
+        });
+    }
+}
+
+// Daño en área (estallido): golpea a todos los enemigos que toquen el círculo.
+function explode(mapState, x, y, radius, damage, ownerId, now) {
+    for (const enemy of mapState.enemies.values()) {
+        if (enemy.health <= 0) continue;
+        if (Math.hypot(enemy.x - x, enemy.y - y) <= radius + enemy.type.radius) {
+            damageEnemy(mapState, enemy, damage, ownerId, now);
+        }
+    }
+
+    const id = createId();
+    mapState.effects.set(id, { id, x, y, radius, createdAt: now, expiresAt: now + EFFECT_LIFETIME_MS });
+}
+
+function findHitEnemy(mapState, x, y, radius) {
+    for (const enemy of mapState.enemies.values()) {
+        if (enemy.health <= 0) continue;
+        if (Math.hypot(x - enemy.x, y - enemy.y) <= radius + enemy.type.radius) return enemy;
+    }
+    return null;
+}
+
+// Fin de un proyectil (impacto, pared o alcance máximo).
+function finishProjectile(mapState, projectile, hitEnemy, now) {
+    mapState.projectiles.delete(projectile.id);
+    if (projectile.kind === "burst") {
+        explode(mapState, projectile.x, projectile.y, projectile.blastRadius, projectile.damage, projectile.ownerId, now);
+    } else if (hitEnemy) {
+        damageEnemy(mapState, hitEnemy, projectile.damage, projectile.ownerId, now);
+    }
+}
+
 function updateProjectiles(mapState, deltaSeconds, now) {
-    for (const [projectileId, projectile] of mapState.projectiles) {
+    for (const projectile of mapState.projectiles.values()) {
         if (now >= projectile.expiresAt) {
-            mapState.projectiles.delete(projectileId);
+            finishProjectile(mapState, projectile, null, now);
             continue;
         }
 
-        const moved = tryMove(
-            mapState.definition,
-            projectile,
-            projectile.dx,
-            projectile.dy,
-            deltaSeconds,
-            PROJECTILE.radius,
-            PROJECTILE.speed
-        );
+        // Avance en subpasos de 8 px para no atravesar enemigos pequeños.
+        const distance = projectile.speed * deltaSeconds;
+        const substeps = Math.max(1, Math.ceil(distance / 8));
+        const stepX = projectile.dx * distance / substeps;
+        const stepY = projectile.dy * distance / substeps;
 
-        if (!moved || isBlocked(mapState.definition, projectile.x, projectile.y, PROJECTILE.radius)) {
-            mapState.projectiles.delete(projectileId);
-            continue;
-        }
-
-        let hitEnemy = null;
-        for (const enemy of mapState.enemies.values()) {
-            if (enemy.health <= 0) continue;
-
-            if (Math.hypot(projectile.x - enemy.x, projectile.y - enemy.y) <= PROJECTILE.radius + enemy.type.radius) {
-                hitEnemy = enemy;
+        for (let step = 0; step < substeps; step++) {
+            const nextX = projectile.x + stepX;
+            const nextY = projectile.y + stepY;
+            if (isBlocked(mapState.definition, nextX, nextY, projectile.radius)) {
+                finishProjectile(mapState, projectile, null, now);
                 break;
             }
-        }
 
-        if (hitEnemy) {
-            hitEnemy.health -= projectile.damage;
-            mapState.projectiles.delete(projectileId);
-
-            if (hitEnemy.health <= 0) {
-                hitEnemy.health = 0;
-                hitEnemy.respawnAt = hitEnemy.summoned
-                    ? Infinity
-                    : now + hitEnemy.type.respawnDelayMs;
-
-                const owner = mapState.players.get(projectile.ownerId);
-                if (owner) {
-                    const leveledUp = grantXp(owner, getEnemyXpReward(hitEnemy));
-                    if (leveledUp) {
-                        send(owner.socket, {
-                            type: "level_up",
-                            level: owner.level,
-                            pendingLevelUps: owner.pendingLevelUps
-                        });
-                    }
-                }
+            projectile.x = nextX;
+            projectile.y = nextY;
+            const hitEnemy = findHitEnemy(mapState, projectile.x, projectile.y, projectile.radius);
+            if (hitEnemy) {
+                finishProjectile(mapState, projectile, hitEnemy, now);
+                break;
             }
         }
     }
 }
 
-function createProjectile(player, mapState, dx, dy, angleOffset) {
-    const cos = Math.cos(angleOffset);
-    const sin = Math.sin(angleOffset);
-    const shotDx = dx * cos - dy * sin;
-    const shotDy = dx * sin + dy * cos;
-    const projectileId = createId();
-    const now = Date.now();
+// Runas: tras armarse, golpean a los enemigos dentro del radio a cada pulso.
+function updateZones(mapState, now) {
+    for (const [zoneId, zone] of mapState.zones) {
+        while (zone.pulsesLeft > 0 && now >= zone.nextPulseAt) {
+            zone.pulsesLeft -= 1;
+            zone.nextPulseAt += zone.pulseMs;
+            for (const enemy of mapState.enemies.values()) {
+                if (enemy.health <= 0) continue;
+                if (Math.hypot(enemy.x - zone.x, enemy.y - zone.y) <= zone.radius + enemy.type.radius * 0.5) {
+                    damageEnemy(mapState, enemy, zone.damage, zone.ownerId, now);
+                }
+            }
+        }
+        if (now >= zone.expiresAt) mapState.zones.delete(zoneId);
+    }
 
-    mapState.projectiles.set(projectileId, {
-        id: projectileId,
-        ownerId: player.id,
-        x: player.x + shotDx * (PLAYER.radius + 8),
-        y: player.y + shotDy * (PLAYER.radius + 8),
-        dx: shotDx,
-        dy: shotDy,
-        damage: player.damage,
-        expiresAt: now + PROJECTILE.lifetimeMs
-    });
+    for (const [effectId, effect] of mapState.effects) {
+        if (now >= effect.expiresAt) mapState.effects.delete(effectId);
+    }
+}
+
+function spawnProjectile(mapState, data) {
+    const id = createId();
+    mapState.projectiles.set(id, { id, ...data });
 }
 
 function createNpcProjectile(npc, mapState, target) {
@@ -1595,24 +1757,101 @@ function createNpcProjectile(npc, mapState, target) {
     if (distance < 1) return;
     const dx = (target.x - npc.x) / distance;
     const dy = (target.y - npc.y) / distance;
-    const id = createId();
-    mapState.projectiles.set(id, {
-        id,
+    spawnProjectile(mapState, {
+        kind: "npc",
         ownerId: npc.id,
         x: npc.x + dx * (NPC_DEFAULTS.radius + 6),
         y: npc.y + dy * (NPC_DEFAULTS.radius + 6),
-        dx, dy, damage: 1, fromNpc: true,
+        dx,
+        dy,
+        radius: PROJECTILE.radius,
+        speed: PROJECTILE.speed,
+        damage: 1,
         expiresAt: Date.now() + PROJECTILE.lifetimeMs
     });
 }
 
-function shootProjectiles(player, mapState, dx, dy) {
-    const count = Math.max(1, player.projectileCount);
-    const step = count === 1 ? 0 : Math.min(0.16, 0.72 / (count - 1));
-    const startAngle = -step * (count - 1) / 2;
+// Dispara el arma seleccionada. (dx, dy) es la dirección normalizada y
+// (targetX, targetY) el punto apuntado, que usa la runa.
+function fireWeapon(player, mapState, dx, dy, targetX, targetY, now) {
+    const weaponId = player.weapon;
+    const weapon = WEAPONS[weaponId];
+    const stats = getWeaponStats(weaponId, player.weaponRanks[weaponId]);
+    const originX = player.x + dx * (PLAYER.radius + 6);
+    const originY = player.y + dy * (PLAYER.radius + 6);
 
-    for (let index = 0; index < count; index++) {
-        createProjectile(player, mapState, dx, dy, startAngle + step * index);
+    if (weaponId === "orb") {
+        const step = stats.count === 1 ? 0 : Math.min(0.16, 0.72 / (stats.count - 1));
+        const startAngle = -step * (stats.count - 1) / 2;
+        for (let index = 0; index < stats.count; index++) {
+            const angle = startAngle + step * index;
+            const cos = Math.cos(angle);
+            const sin = Math.sin(angle);
+            spawnProjectile(mapState, {
+                kind: "orb",
+                ownerId: player.id,
+                x: originX,
+                y: originY,
+                dx: dx * cos - dy * sin,
+                dy: dx * sin + dy * cos,
+                radius: PROJECTILE.radius,
+                speed: PROJECTILE.speed,
+                damage: stats.damage,
+                expiresAt: now + PROJECTILE.lifetimeMs
+            });
+        }
+        return;
+    }
+
+    if (weaponId === "burst") {
+        spawnProjectile(mapState, {
+            kind: "burst",
+            ownerId: player.id,
+            x: originX,
+            y: originY,
+            dx,
+            dy,
+            radius: 4,
+            speed: weapon.speed,
+            damage: stats.damage,
+            blastRadius: stats.radius,
+            expiresAt: now + weapon.lifetimeMs
+        });
+        return;
+    }
+
+    if (weaponId === "rune") {
+        // Se coloca en el punto apuntado, como mucho a weapon.range del jugador.
+        let x = Number.isFinite(targetX) ? targetX : player.x + dx * weapon.range * 0.5;
+        let y = Number.isFinite(targetY) ? targetY : player.y + dy * weapon.range * 0.5;
+        const distance = Math.hypot(x - player.x, y - player.y);
+        if (distance > weapon.range) {
+            x = player.x + (x - player.x) / distance * weapon.range;
+            y = player.y + (y - player.y) / distance * weapon.range;
+        }
+        const bounds = getMovementBounds(mapState.definition);
+        x = clamp(x, bounds.x, bounds.x + bounds.w);
+        y = clamp(y, bounds.y, bounds.y + bounds.h);
+
+        const ownRunes = Array.from(mapState.zones.values()).filter(zone => zone.ownerId === player.id);
+        if (ownRunes.length >= weapon.maxActive) mapState.zones.delete(ownRunes[0].id);
+
+        const id = createId();
+        const armAt = now + stats.armMs;
+        mapState.zones.set(id, {
+            id,
+            ownerId: player.id,
+            x,
+            y,
+            radius: stats.radius,
+            damage: stats.damage,
+            pulseMs: stats.pulseMs,
+            pulsesLeft: stats.pulses,
+            createdAt: now,
+            armAt,
+            nextPulseAt: armAt,
+            expiresAt: armAt + stats.pulseMs * (stats.pulses - 1) + 200
+        });
     }
 }
 
@@ -1934,8 +2173,9 @@ wss.on("connection", socket => {
                 level: 1,
                 xp: 0,
                 kills: 0,
-                damage: PROGRESSION.baseDamage,
-                projectileCount: PROGRESSION.baseProjectiles,
+                weapon: "orb",
+                weaponRanks: { orb: 1 },
+                weaponCooldowns: {},
                 pendingLevelUps: 0,
                 deadUntil: 0,
                 stamina: SPRINT.maxStamina,
@@ -1949,7 +2189,6 @@ wss.on("connection", socket => {
                 exitArmed: false,
                 npcTrust: {},
                 lastChat: 0,
-                lastShot: 0,
                 mapId: requestedMapId,
                 initialMapId: world.initialMapId,
                 world,
@@ -1969,6 +2208,7 @@ wss.on("connection", socket => {
                 physics: publicPhysics(),
                 enemyTypes: publicEnemyTypes(),
                 tickRate: TICK_RATE,
+                weapons: publicWeapons(),
                 you: publicPlayer(player)
             });
 
@@ -2000,45 +2240,63 @@ wss.on("connection", socket => {
             return;
         }
 
-        if (message.type === "interact_npc") {
+        if (message.type === "interact_npc" || message.type === "npc_talk" || message.type === "npc_follow" || message.type === "npc_stop") {
             const mapState = world.maps.get(player.mapId);
             const npc = mapState.npcs.get(String(message.npcId || ""));
-            if (!npc || Math.hypot(player.x - npc.x, player.y - npc.y) > 62) return;
+            if (!npc) return;
+
+            const isMyFollower = npc.followingPlayerId === player.id;
+            // Para despedir a tu acompañante no hace falta estar pegado a él
+            // (puede haberse quedado atascado detrás de una pared).
+            const nearby = Math.hypot(player.x - npc.x, player.y - npc.y) <= 62;
+            if (!nearby && !(message.type === "npc_stop" && isMyFollower)) return;
+
+            if (message.type === "npc_talk") {
+                player.npcTrust[npc.id] = Math.min(NPC_DEFAULTS.followConfidence, (player.npcTrust[npc.id] || 0) + 1);
+            }
+
+            const trust = player.npcTrust[npc.id] || 0;
+            if (message.type === "npc_follow" && trust >= NPC_DEFAULTS.followConfidence && (!npc.followingPlayerId || isMyFollower)) {
+                npc.followingPlayerId = player.id;
+            }
+
+            if (message.type === "npc_stop" && isMyFollower) {
+                // Se queda esperando donde está.
+                npc.followingPlayerId = null;
+                npc.homeX = npc.x;
+                npc.homeY = npc.y;
+            }
+
             send(socket, { type: "npc_details", npc: {
                 id: npc.id, name: npc.name, message: npc.message, history: npc.history,
-                personality: npc.personality, trust: player.npcTrust[npc.id] || 0, requiredTrust: NPC_DEFAULTS.followConfidence,
-                following: npc.followingPlayerId === player.id
+                personality: npc.personality, trust, requiredTrust: NPC_DEFAULTS.followConfidence,
+                following: npc.followingPlayerId === player.id,
+                followingOther: Boolean(npc.followingPlayerId) && npc.followingPlayerId !== player.id
             }});
             return;
         }
 
-        if (message.type === "npc_talk" || message.type === "npc_follow") {
-            const mapState = world.maps.get(player.mapId);
-            const npc = mapState.npcs.get(String(message.npcId || ""));
-            if (!npc || Math.hypot(player.x - npc.x, player.y - npc.y) > 62) return;
-            if (message.type === "npc_talk") player.npcTrust[npc.id] = Math.min(NPC_DEFAULTS.followConfidence, (player.npcTrust[npc.id] || 0) + 1);
-            const trust = player.npcTrust[npc.id] || 0;
-            if (message.type === "npc_follow" && trust >= NPC_DEFAULTS.followConfidence && (!npc.followingPlayerId || npc.followingPlayerId === player.id)) npc.followingPlayerId = player.id;
-            send(socket, { type: "npc_details", npc: {
-                id: npc.id, name: npc.name, message: npc.message, history: npc.history,
-                personality: npc.personality, trust, requiredTrust: NPC_DEFAULTS.followConfidence,
-                following: npc.followingPlayerId === player.id
-            }});
+        if (message.type === "select_weapon") {
+            const weaponId = String(message.weapon || "");
+            if (!Object.hasOwn(WEAPONS, weaponId) || !player.weaponRanks[weaponId]) return;
+            player.weapon = weaponId;
             return;
         }
 
         if (message.type === "shoot") {
             const mapState = world.maps.get(player.mapId);
             const now = Date.now();
-            if (player.health <= 0 || now - player.lastShot < PROJECTILE.cooldownMs) return;
+            const weapon = WEAPONS[player.weapon];
+            const lastShot = player.weaponCooldowns[player.weapon] || 0;
+            if (player.health <= 0 || now - lastShot < weapon.cooldownMs) return;
 
             const dx = Number(message.dx);
             const dy = Number(message.dy);
             const length = Math.hypot(dx, dy);
             if (!Number.isFinite(length) || length < 0.1) return;
 
-            player.lastShot = now;
-            shootProjectiles(player, mapState, dx / length, dy / length);
+            player.weaponCooldowns[player.weapon] = now;
+            fireWeapon(player, mapState, dx / length, dy / length, Number(message.tx), Number(message.ty), now);
             return;
         }
 
@@ -2136,6 +2394,7 @@ const gameLoop = setInterval(() => {
             updateNpcs(mapState, deltaSeconds, now);
 
             updateProjectiles(mapState, deltaSeconds, now);
+            updateZones(mapState, now);
             broadcastMapState(world, mapState.definition.id);
         }
     }
