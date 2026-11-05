@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const vm = require("vm");
+const zlib = require("zlib");
 const WebSocket = require("ws");
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -56,6 +57,28 @@ const PROGRESSION = {
     baseProjectiles: 1
 };
 
+// Movimiento por pasos fijos: cliente y servidor ejecutan exactamente la misma
+// simulación (stepPlayer) con pasos de MOVE_STEP_MS, lo que permite que el
+// cliente prediga su posición y la reconcilie sin tirones.
+const MOVEMENT = {
+    stepMs: 1000 / 60,
+    maxStepsPerMessage: 60,      // como mucho 1 s de movimiento por mensaje
+    maxQueuedMessages: 40,
+    initialBudgetMs: 200,        // margen para absorber jitter de red
+    maxBudgetMs: 1000,           // impide acelerar enviando pasos acumulados
+    idleTimeoutMs: 250           // sin inputs: el jugador deja de animarse
+};
+
+const NETWORK = {
+    maxPayloadBytes: 4 * 1024,
+    messagesPerSecond: 80,       // por encima se ignoran los mensajes
+    abusiveMessagesPerSecond: 300 // por encima se cierra la conexión
+};
+
+// Codificación de tiles en los datos de dibujo (ver buildMapRenderPayload).
+const TILE_CODE_TILESET = 1048576;
+const TILE_CODE_ROW = 1024;
+
 const WORLD_PASSWORD_LENGTH = 6;
 const MAPS_DIRECTORY = path.join(__dirname, "maps");
 const ENEMY_TYPES_DIRECTORY = path.join(__dirname, "enemy-types");
@@ -87,6 +110,8 @@ const worlds = new Map();
 const mapDefinitions = loadMapDefinitions();
 const enemyTypes = loadEnemyTypes();
 validateMapEnemyTypes();
+validateMapLinks();
+const mapRenderData = buildAllMapRenderData();
 
 const MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -475,6 +500,133 @@ function validateMapEnemyTypes() {
     }
 }
 
+// Avisa (sin detener el servidor) de teletransportes que no llevan a ningún
+// sitio y de mapas sin salida o inalcanzables desde otros mapas.
+function validateMapLinks() {
+    const reachable = new Set();
+
+    for (const mapDefinition of mapDefinitions.values()) {
+        for (const exit of mapDefinition.exits || []) {
+            const target = mapDefinitions.get(exit.targetMap);
+            if (!target) {
+                console.warn(`[MAPAS] ${mapDefinition.id}: teletransporte en (${exit.x}, ${exit.y}) apunta a un mapa inexistente "${exit.targetMap}".`);
+            } else if (!target.entries?.[exit.targetEntry]) {
+                console.warn(`[MAPAS] ${mapDefinition.id}: teletransporte en (${exit.x}, ${exit.y}) apunta a "${exit.targetMap}#${exit.targetEntry}", pero ese punto de entrada no existe.`);
+            } else if (target.id !== mapDefinition.id) {
+                reachable.add(target.id);
+            }
+        }
+    }
+
+    for (const mapDefinition of mapDefinitions.values()) {
+        if ((mapDefinition.exits || []).length === 0) {
+            console.warn(`[MAPAS] ${mapDefinition.id}: no tiene ninguna salida.`);
+        }
+        if (!reachable.has(mapDefinition.id)) {
+            console.warn(`[MAPAS] ${mapDefinition.id}: ningún otro mapa lleva hasta aquí (solo accesible desde el menú).`);
+        }
+    }
+}
+
+// Los datos de dibujo (capas de tiles) se sirven por HTTP comprimidos y
+// cacheables en vez de enviarse por WebSocket en cada cambio de mapa.
+// Formato compacto por capa: rejilla (x, y, w, h) recorrida por filas y
+// codificada por tramos: runs = [codigo, repeticiones, ...], donde
+// codigo = 0 (vacío) o 1 + tileset * 2^20 + sy * 1024 + sx.
+// Los tiles animados van aparte: anim = [x, y, idAnimacion, ...].
+// Así map3 (50.000 tiles casi iguales) pasa de ~2,3 MB a unos pocos KB.
+
+function buildMapRenderPayload(mapDefinition) {
+    const tilesets = (mapDefinition.tilesets || []).filter(tileset => tileset && tileset.id);
+    const tilesetIndex = new Map(tilesets.map((tileset, index) => [tileset.id, index]));
+    const layers = [];
+
+    for (const layer of mapDefinition.layers || []) {
+        if (!layer || layer.visible === false || !layer.data) continue;
+        const codes = new Map();
+        const anim = [];
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+
+        for (const [key, tile] of Object.entries(layer.data)) {
+            const position = parseTileKey(key);
+            if (!position || !tile) continue;
+
+            if (tile.animationId) {
+                anim.push(position.tileX, position.tileY, tile.animationId);
+                continue;
+            }
+
+            const index = tilesetIndex.get(tile.tilesetId);
+            const sx = Number(tile.x) || 0;
+            const sy = Number(tile.y) || 0;
+            if (index === undefined || sx < 0 || sy < 0 || sx >= TILE_CODE_ROW || sy >= TILE_CODE_ROW) continue;
+
+            codes.set(`${position.tileX},${position.tileY}`, 1 + index * TILE_CODE_TILESET + sy * TILE_CODE_ROW + sx);
+            minX = Math.min(minX, position.tileX);
+            minY = Math.min(minY, position.tileY);
+            maxX = Math.max(maxX, position.tileX);
+            maxY = Math.max(maxY, position.tileY);
+        }
+
+        if (codes.size === 0 && anim.length === 0) continue;
+
+        const grid = { x: 0, y: 0, w: 0, h: 0, runs: [] };
+        if (codes.size > 0) {
+            grid.x = minX;
+            grid.y = minY;
+            grid.w = maxX - minX + 1;
+            grid.h = maxY - minY + 1;
+            let previous = null;
+            let count = 0;
+            for (let y = minY; y <= maxY; y++) {
+                for (let x = minX; x <= maxX; x++) {
+                    const code = codes.get(`${x},${y}`) || 0;
+                    if (code === previous) {
+                        count += 1;
+                    } else {
+                        if (previous !== null) grid.runs.push(previous, count);
+                        previous = code;
+                        count = 1;
+                    }
+                }
+            }
+            grid.runs.push(previous, count);
+        }
+
+        layers.push({ ...grid, anim });
+    }
+
+    if (layers.length === 0) return null;
+
+    return {
+        tileSize: mapDefinition.tileSize,
+        tilesets: tilesets.map(tileset => ({ id: tileset.id, src: tileset.src || tileset.name })),
+        animations: mapDefinition.animations || {},
+        layers
+    };
+}
+
+function buildAllMapRenderData() {
+    const result = new Map();
+
+    for (const mapDefinition of mapDefinitions.values()) {
+        const payload = buildMapRenderPayload(mapDefinition);
+        if (!payload) continue;
+
+        const raw = Buffer.from(JSON.stringify(payload));
+        const version = crypto.createHash("sha1").update(raw).digest("hex").slice(0, 12);
+        result.set(mapDefinition.id, {
+            version,
+            etag: `"${version}"`,
+            url: `/mapdata/${encodeURIComponent(mapDefinition.id)}.json?v=${version}`,
+            raw,
+            gzip: zlib.gzipSync(raw, { level: 9 })
+        });
+    }
+
+    return result;
+}
+
 function randomBetween(min, max) {
     return min + Math.random() * (max - min);
 }
@@ -684,8 +836,11 @@ function findSpawnPosition(mapState) {
     return spawn;
 }
 
+// IMPORTANTE: tryMove y stepPlayer tienen un gemelo exacto en public/game.js
+// (predicción del cliente). Si cambias uno, cambia el otro. Se usa Math.sqrt
+// y no Math.hypot porque sqrt da el mismo resultado en todos los navegadores.
 function tryMove(mapDefinition, entity, dx, dy, deltaSeconds, radius = PLAYER.radius, speed = PLAYER.speed) {
-    const length = Math.hypot(dx, dy);
+    const length = Math.sqrt(dx * dx + dy * dy);
     if (length > 1) {
         dx /= length;
         dy /= length;
@@ -704,41 +859,185 @@ function tryMove(mapDefinition, entity, dx, dy, deltaSeconds, radius = PLAYER.ra
     entity.x = clamp(entity.x, bounds.x + radius, bounds.x + bounds.w - radius);
     entity.y = clamp(entity.y, bounds.y + radius, bounds.y + bounds.h - radius);
 
-    return Math.hypot(entity.x - previousX, entity.y - previousY) > 0.01;
+    const movedX = entity.x - previousX;
+    const movedY = entity.y - previousY;
+    return movedX * movedX + movedY * movedY > 0.0001;
 }
 
+// Un paso fijo de movimiento del jugador. El esprint solo puede empezar con
+// al menos SPRINT.minimumToStart de estamina y se mantiene hasta agotarla.
+function stepPlayer(mapDefinition, player, dx, dy, sprint) {
+    const deltaSeconds = MOVEMENT.stepMs / 1000;
+    const moving = dx !== 0 || dy !== 0;
+
+    if (!moving || !sprint || player.stamina <= 0) {
+        player.sprinting = false;
+    } else if (!player.sprinting && player.stamina >= SPRINT.minimumToStart) {
+        player.sprinting = true;
+    }
+
+    const speed = PLAYER.speed * (player.sprinting ? SPRINT.multiplier : 1);
+
+    if (player.sprinting) {
+        player.stamina = Math.max(0, player.stamina - SPRINT.drainPerSecond * deltaSeconds);
+    } else {
+        player.stamina = Math.min(SPRINT.maxStamina, player.stamina + SPRINT.recoverPerSecond * deltaSeconds);
+    }
+
+    player.moving = moving;
+    if (moving) {
+        if (Math.abs(dx) > Math.abs(dy)) {
+            player.direction = dx > 0 ? "right" : "left";
+        } else {
+            player.direction = dy > 0 ? "down" : "up";
+        }
+        tryMove(mapDefinition, player, dx, dy, deltaSeconds, PLAYER.radius, speed);
+    }
+}
+
+function publicPhysics() {
+    return {
+        stepMs: MOVEMENT.stepMs,
+        radius: PLAYER.radius,
+        speed: PLAYER.speed,
+        sprintMultiplier: SPRINT.multiplier,
+        maxStamina: SPRINT.maxStamina,
+        drainPerSecond: SPRINT.drainPerSecond,
+        recoverPerSecond: SPRINT.recoverPerSecond,
+        minimumToStart: SPRINT.minimumToStart
+    };
+}
+
+function publicEnemyTypes() {
+    const types = {};
+    for (const type of enemyTypes.values()) {
+        types[type.id] = {
+            name: type.name,
+            maxHealth: type.health,
+            radius: type.radius,
+            color: type.color,
+            shape: type.shape
+        };
+    }
+    return types;
+}
+
+// Valida la lista de comandos de movimiento que envía el cliente:
+// [[dx, dy, sprint(0/1), pasos], ...]
+function parseMoveCommands(value) {
+    if (!Array.isArray(value) || value.length === 0 || value.length > MOVEMENT.maxStepsPerMessage) return null;
+
+    const list = [];
+    let steps = 0;
+
+    for (const command of value) {
+        if (!Array.isArray(command) || command.length !== 4) return null;
+        const dx = Number(command[0]);
+        const dy = Number(command[1]);
+        const count = Number(command[3]);
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isInteger(count) || count < 1) return null;
+
+        steps += count;
+        if (steps > MOVEMENT.maxStepsPerMessage) return null;
+        list.push([clamp(dx, -1, 1), clamp(dy, -1, 1), command[2] === 1, count]);
+    }
+
+    return { list, steps };
+}
+
+// Procesa los inputs en cola del jugador sin superar el tiempo real
+// transcurrido (evita que un cliente modificado se mueva más rápido).
+function processPlayerMovement(world, player, elapsedMs, now) {
+    player.moveBudgetMs = Math.min(MOVEMENT.maxBudgetMs, player.moveBudgetMs + elapsedMs);
+
+    while (player.moveQueue.length > 0) {
+        const message = player.moveQueue[0];
+        const cost = message.steps * MOVEMENT.stepMs;
+        if (cost > player.moveBudgetMs) break;
+
+        player.moveQueue.shift();
+        player.moveBudgetMs -= cost;
+        const epoch = player.epoch;
+        const mapDefinition = world.maps.get(player.mapId).definition;
+
+        for (const [dx, dy, sprint, count] of message.commands) {
+            for (let step = 0; step < count; step++) {
+                stepPlayer(mapDefinition, player, dx, dy, sprint);
+            }
+        }
+
+        player.lastProcessedSeq = message.seq;
+        player.lastMoveAt = now;
+
+        checkMapTransition(world, player);
+        // Si ha cambiado de mapa, el resto de la cola ya se ha descartado.
+        if (player.epoch !== epoch) break;
+    }
+
+    if (now - player.lastMoveAt > MOVEMENT.idleTimeoutMs) player.moving = false;
+}
+
+// Invalida los inputs en vuelo (teletransporte, muerte, reaparición): el
+// cliente detecta el cambio de "epoch" y se recoloca en la posición del servidor.
+function resetPlayerMovement(player) {
+    player.epoch += 1;
+    player.moveQueue.length = 0;
+    player.moving = false;
+    player.sprinting = false;
+    player.exitArmed = false;
+}
+
+function roundCoord(value) {
+    return Math.round(value * 10) / 10;
+}
+
+// Estado completo del propio jugador. La posición y la estamina van sin
+// redondear porque el cliente reproduce sus inputs pendientes desde aquí.
 function publicPlayer(player) {
     return {
-        id: player.id,
-        name: player.name,
-        x: Number(player.x.toFixed(3)),
-        y: Number(player.y.toFixed(3)),
+        x: player.x,
+        y: player.y,
+        stamina: player.stamina,
+        sprinting: player.sprinting,
+        epoch: player.epoch,
+        ack: player.lastProcessedSeq,
         direction: player.direction,
-        moving: player.moving,
         health: player.health,
         maxHealth: player.maxHealth,
-        appearance: player.appearance,
         level: player.level,
         xp: player.xp,
         xpToNext: getXpToNextLevel(player.level),
         kills: player.kills,
         damage: player.damage,
         projectileCount: player.projectileCount,
-        pendingLevelUps: player.pendingLevelUps
-        ,stamina: Math.round(player.stamina)
-        ,maxStamina: SPRINT.maxStamina
+        pendingLevelUps: player.pendingLevelUps,
+        maxStamina: SPRINT.maxStamina
     };
 }
 
-function publicNpc(npc, viewerId) {
+// Versión reducida que reciben todos los jugadores del mapa (20 veces/s).
+function publicPlayerSummary(player) {
     return {
-        id: npc.id,
-        name: npc.name,
-        x: Number(npc.x.toFixed(3)),
-        y: Number(npc.y.toFixed(3)),
-        radius: NPC_DEFAULTS.radius,
-        color: npc.color,
-        following: npc.followingPlayerId === viewerId
+        i: player.id,
+        n: player.name,
+        x: roundCoord(player.x),
+        y: roundCoord(player.y),
+        d: player.direction,
+        m: player.moving ? 1 : 0,
+        h: player.health,
+        mh: player.maxHealth,
+        a: player.appearance
+    };
+}
+
+function publicNpc(npc) {
+    return {
+        i: npc.id,
+        n: npc.name,
+        x: roundCoord(npc.x),
+        y: roundCoord(npc.y),
+        c: npc.color,
+        f: npc.followingPlayerId
     };
 }
 
@@ -746,28 +1045,23 @@ function publicEnemy(enemy) {
     if (enemy.health <= 0) return null;
 
     return {
-        id: enemy.id,
-        name: enemy.type.name,
-        x: Number(enemy.x.toFixed(3)),
-        y: Number(enemy.y.toFixed(3)),
-        state: enemy.state,
-        health: enemy.health,
-        maxHealth: enemy.type.health,
-        type: enemy.typeId,
-        ai: enemy.type.ai,
-        radius: enemy.type.radius,
-        color: enemy.type.color,
-        shape: enemy.type.shape
+        i: enemy.id,
+        t: enemy.typeId,
+        x: roundCoord(enemy.x),
+        y: roundCoord(enemy.y),
+        h: enemy.health,
+        s: enemy.state
     };
 }
 
 function publicProjectile(projectile) {
-    return {
-        id: projectile.id,
-        x: Number(projectile.x.toFixed(3)),
-        y: Number(projectile.y.toFixed(3)),
-        color: projectile.color || "#f9d65c"
+    const result = {
+        i: projectile.id,
+        x: roundCoord(projectile.x),
+        y: roundCoord(projectile.y)
     };
+    if (projectile.fromNpc) result.n = 1;
+    return result;
 }
 
 function getXpToNextLevel(level) {
@@ -844,13 +1138,16 @@ function publicMap(mapDefinition) {
         gridHeight: mapDefinition.gridHeight,
         width: mapDefinition.width,
         height: mapDefinition.height,
-        tilesets: mapDefinition.tilesets || [],
-        layers: mapDefinition.layers || [],
-        animations: mapDefinition.animations || {},
         walls: mapDefinition.walls || [],
-        exits: mapDefinition.exits || [],
+        exits: (mapDefinition.exits || []).map(exit => ({ x: exit.x, y: exit.y, w: exit.w, h: exit.h })),
         playableBounds: mapDefinition.playableBounds || null,
-        visuals: mapDefinition.visuals || {}
+        visuals: mapDefinition.visuals || {},
+        // Las capas se descargan aparte por HTTP (gzip + caché del navegador).
+        render: mapRenderData.get(mapDefinition.id)?.url || null,
+        // Mapas vecinos: el cliente los precarga para que cambiar de mapa sea instantáneo.
+        prefetch: Array.from(new Set((mapDefinition.exits || [])
+            .map(exit => mapRenderData.get(exit.targetMap)?.url)
+            .filter(Boolean)))
     };
 }
 
@@ -872,22 +1169,23 @@ function broadcastMapState(world, mapId) {
     const mapState = world.maps.get(mapId);
     if (!mapState || mapState.players.size === 0) return;
 
-    const visibleEnemies = Array.from(mapState.enemies.values(), publicEnemy)
-        .filter(Boolean);
-    const payload = {
-        type: "players",
-        serverTime: Date.now(),
-        players: Array.from(mapState.players.values(), publicPlayer),
-        enemies: visibleEnemies,
+    // La parte común se serializa una sola vez; a cada jugador solo se le
+    // añade su propio estado ("you").
+    const shared = JSON.stringify({
+        type: "state",
+        t: Date.now(),
+        players: Array.from(mapState.players.values(), publicPlayerSummary),
+        enemies: Array.from(mapState.enemies.values(), publicEnemy).filter(Boolean),
+        npcs: Array.from(mapState.npcs.values(), publicNpc),
         projectiles: Array.from(mapState.projectiles.values(), publicProjectile)
-    };
+    }).slice(0, -1);
+
     for (const player of mapState.players.values()) {
-        if (player.socket.readyState === WebSocket.OPEN) {
-            player.socket.send(JSON.stringify({
-                ...payload,
-                npcs: Array.from(mapState.npcs.values(), npc => publicNpc(npc, player.id))
-            }));
-        }
+        if (player.socket.readyState !== WebSocket.OPEN) continue;
+        // Si el móvil va atrasado con la red, no apilamos más estados: el
+        // siguiente ya traerá la información actualizada.
+        if (player.socket.bufferedAmount > 64 * 1024) continue;
+        player.socket.send(`${shared},"you":${JSON.stringify(publicPlayer(player))}}`);
     }
 }
 
@@ -1121,13 +1419,12 @@ function updateEnemy(mapState, enemy, deltaSeconds, now) {
         if (targetPlayer.health === 0) {
             resetPlayerProgression(targetPlayer);
             targetPlayer.deadUntil = now + PLAYER.respawnDelayMs;
-            targetPlayer.input.dx = 0;
-            targetPlayer.input.dy = 0;
+            resetPlayerMovement(targetPlayer);
             send(targetPlayer.socket, {
                 type: "progress_reset",
                 player: publicPlayer(targetPlayer)
             });
-            broadcastSystemMessage({ players: mapState.players }, `${targetPlayer.name} ha caÃ­do y volverÃ¡ pronto.`);
+            broadcastSystemMessage({ players: mapState.players }, `${targetPlayer.name} ha caído y volverá pronto.`);
         }
     }
 }
@@ -1188,13 +1485,14 @@ function updatePlayerRespawn(mapState, player, now) {
     player.y = spawn.y;
     player.health = player.maxHealth;
     player.deadUntil = 0;
-    player.input.dx = 0;
-    player.input.dy = 0;
+    player.stamina = SPRINT.maxStamina;
+    resetPlayerMovement(player);
     player.transitionLockedUntil = now + 500;
     send(player.socket, {
         type: "scene",
         mapId: initialMapState.definition.id,
-        map: publicMap(initialMapState.definition)
+        map: publicMap(initialMapState.definition),
+        you: publicPlayer(player)
     });
     broadcastSystemMessage({ players: initialMapState.players }, `${player.name} ha vuelto al mundo.`);
     return true;
@@ -1288,7 +1586,6 @@ function createProjectile(player, mapState, dx, dy, angleOffset) {
         dx: shotDx,
         dy: shotDy,
         damage: player.damage,
-        color: "#f9d65c",
         expiresAt: now + PROJECTILE.lifetimeMs
     });
 }
@@ -1304,7 +1601,7 @@ function createNpcProjectile(npc, mapState, target) {
         ownerId: npc.id,
         x: npc.x + dx * (NPC_DEFAULTS.radius + 6),
         y: npc.y + dy * (NPC_DEFAULTS.radius + 6),
-        dx, dy, damage: 1, color: "#71d7ff",
+        dx, dy, damage: 1, fromNpc: true,
         expiresAt: Date.now() + PROJECTILE.lifetimeMs
     });
 }
@@ -1335,97 +1632,219 @@ function transitionPlayer(world, player, exit) {
     player.mapId = targetMap.id;
     player.x = targetEntry.x;
     player.y = targetEntry.y;
-    player.input.dx = 0;
-    player.input.dy = 0;
+    resetPlayerMovement(player);
     player.transitionLockedUntil = Date.now() + 500;
 
     send(player.socket, {
         type: "scene",
         mapId: targetMap.id,
-        map: publicMap(targetMap)
+        map: publicMap(targetMap),
+        you: publicPlayer(player)
     });
 
     return true;
 }
 
 function checkMapTransition(world, player) {
-    if (Date.now() < player.transitionLockedUntil) return false;
-
     const mapState = world.maps.get(player.mapId);
     const exit = (mapState.definition.exits || []).find(candidate =>
         circleIntersectsRect(player.x, player.y, PLAYER.radius, candidate)
     );
 
+    // Tras llegar a un mapa (a menudo encima del teletransporte de vuelta) hay
+    // que salir de la zona antes de que un teletransporte vuelva a activarse.
+    // Así se evita el "ping-pong" entre dos mapas.
+    if (!player.exitArmed) {
+        if (!exit) player.exitArmed = true;
+        return false;
+    }
+
+    if (Date.now() < player.transitionLockedUntil) return false;
     return exit ? transitionPlayer(world, player, exit) : false;
 }
 
-function serveFileFromRoot(req, res, rootDirectory, requestPath) {
-    const normalized = path.posix.normalize(requestPath);
-    if (normalized.includes("..")) {
-        res.writeHead(403);
-        res.end("Forbidden");
+const COMPRESSIBLE_EXTENSIONS = new Set([".html", ".css", ".js", ".json", ".svg"]);
+const staticFileCache = new Map();
+
+function sendPlain(res, status, text) {
+    res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(text);
+}
+
+function acceptsGzip(req) {
+    return /\bgzip\b/.test(String(req.headers["accept-encoding"] || ""));
+}
+
+// Envía un recurso con ETag (respuesta 304 si el navegador ya lo tiene) y
+// gzip si el navegador lo acepta.
+function sendCachedBody(req, res, { etag, contentType, cacheControl, raw, gzip }) {
+    const headers = {
+        "Content-Type": contentType,
+        "Cache-Control": cacheControl,
+        ETag: etag,
+        Vary: "Accept-Encoding"
+    };
+
+    if (req.headers["if-none-match"] === etag) {
+        res.writeHead(304, headers);
+        res.end();
         return;
     }
 
-    const safePath = decodeURIComponent(normalized).replace(/^\/+/, "");
-    const filePath = path.join(rootDirectory, safePath);
+    const useGzip = gzip && acceptsGzip(req);
+    if (useGzip) headers["Content-Encoding"] = "gzip";
+    const body = useGzip ? gzip : raw;
+    headers["Content-Length"] = body.length;
+    res.writeHead(200, headers);
+    res.end(req.method === "HEAD" ? undefined : body);
+}
+
+function serveFileFromRoot(req, res, rootDirectory, requestPath, cacheControl) {
+    let decodedPath;
+    try {
+        decodedPath = decodeURIComponent(requestPath);
+    } catch {
+        // URL mal formada (p. ej. "%E0%A4%A"): antes tumbaba el servidor.
+        sendPlain(res, 400, "Bad request");
+        return;
+    }
+
+    if (decodedPath.includes("\0")) {
+        sendPlain(res, 400, "Bad request");
+        return;
+    }
+
+    const safePath = path.posix.normalize(decodedPath).replace(/^\/+/, "");
     const resolvedRoot = path.resolve(rootDirectory);
-    const resolvedFile = path.resolve(filePath);
+    const resolvedFile = path.resolve(resolvedRoot, safePath);
 
     if (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(resolvedRoot + path.sep)) {
-        res.writeHead(403);
-        res.end("Forbidden");
+        sendPlain(res, 403, "Forbidden");
         return;
     }
 
     fs.stat(resolvedFile, (error, stat) => {
         if (error || !stat.isFile()) {
-            res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-            res.end("Not found");
+            sendPlain(res, 404, "Not found");
             return;
         }
 
         const extension = path.extname(resolvedFile).toLowerCase();
+        const contentType = MIME_TYPES[extension] || "application/octet-stream";
+        const etag = `"${stat.size.toString(36)}-${Math.floor(stat.mtimeMs).toString(36)}"`;
 
-        res.writeHead(200, {
-            "Content-Type": MIME_TYPES[extension] || "application/octet-stream",
-            "Cache-Control": "no-cache"
+        if (req.headers["if-none-match"] === etag) {
+            res.writeHead(304, { ETag: etag, "Cache-Control": cacheControl });
+            res.end();
+            return;
+        }
+
+        const cached = staticFileCache.get(resolvedFile);
+        if (cached && cached.etag === etag) {
+            sendCachedBody(req, res, { ...cached, cacheControl });
+            return;
+        }
+
+        fs.readFile(resolvedFile, (readError, raw) => {
+            if (readError) {
+                sendPlain(res, 500, "Error");
+                return;
+            }
+
+            const entry = {
+                etag,
+                contentType,
+                raw,
+                gzip: COMPRESSIBLE_EXTENSIONS.has(extension) && raw.length > 1024
+                    ? zlib.gzipSync(raw, { level: 6 })
+                    : null
+            };
+            staticFileCache.set(resolvedFile, entry);
+            sendCachedBody(req, res, { ...entry, cacheControl });
         });
-
-        fs.createReadStream(resolvedFile).pipe(res);
     });
 }
 
-function serveStatic(req, res) {
-    let requestPath = req.url.split("?")[0];
+function serveStatic(req, res, requestPath) {
     if (requestPath === "/") requestPath = "/index.html";
 
     if (requestPath.startsWith("/maps/")) {
-        serveFileFromRoot(req, res, MAPS_DIRECTORY, requestPath.slice("/maps/".length));
+        // Tilesets y sprites: caché de 1 hora (se revalida con ETag).
+        serveFileFromRoot(req, res, MAPS_DIRECTORY, requestPath.slice("/maps/".length), "public, max-age=3600");
         return;
     }
 
-    serveFileFromRoot(req, res, path.join(__dirname, "public"), requestPath);
+    // HTML/JS/CSS: el navegador revalida siempre, pero con ETag recibe un 304 vacío.
+    serveFileFromRoot(req, res, path.join(__dirname, "public"), requestPath, "no-cache");
+}
+
+function serveMapRenderData(req, res, requestPath) {
+    let mapId;
+    try {
+        mapId = decodeURIComponent(requestPath.slice("/mapdata/".length).replace(/\.json$/, ""));
+    } catch {
+        sendPlain(res, 400, "Bad request");
+        return;
+    }
+
+    const data = mapRenderData.get(mapId);
+    if (!data) {
+        sendPlain(res, 404, "Not found");
+        return;
+    }
+
+    sendCachedBody(req, res, {
+        etag: data.etag,
+        contentType: "application/json; charset=utf-8",
+        // La URL lleva la versión (?v=hash), así que puede cachearse para siempre.
+        cacheControl: "public, max-age=31536000, immutable",
+        raw: data.raw,
+        gzip: data.gzip
+    });
 }
 
 const server = http.createServer((req, res) => {
-    if (req.url === "/maps") {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+        sendPlain(res, 405, "Method not allowed");
+        return;
+    }
+
+    const requestPath = String(req.url || "/").split("?")[0];
+
+    if (requestPath === "/maps") {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(Array.from(mapDefinitions.values(), publicMapOption)));
         return;
     }
 
-    if (req.url === "/health") {
+    if (requestPath === "/health") {
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         const playerCount = Array.from(worlds.values())
             .reduce((total, world) => total + world.players.size, 0);
         res.end(JSON.stringify({ ok: true, players: playerCount, worlds: worlds.size }));
         return;
     }
-    serveStatic(req, res);
+
+    if (requestPath.startsWith("/mapdata/")) {
+        serveMapRenderData(req, res, requestPath);
+        return;
+    }
+
+    serveStatic(req, res, requestPath);
 });
 
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({
+    server,
+    maxPayload: NETWORK.maxPayloadBytes,
+    // Comprime los mensajes del juego (el estado se repite mucho y comprime muy bien).
+    perMessageDeflate: {
+        zlibDeflateOptions: { level: 4, memLevel: 7 },
+        serverMaxWindowBits: 13,
+        clientNoContextTakeover: true,
+        threshold: 256,
+        concurrencyLimit: 10
+    }
+});
 
 wss.on("connection", socket => {
     let playerId = null;
@@ -1438,7 +1857,22 @@ wss.on("connection", socket => {
 
     send(socket, { type: "connected" });
 
+    let rateWindowStart = Date.now();
+    let rateWindowCount = 0;
+
     socket.on("message", rawMessage => {
+        const now = Date.now();
+        if (now - rateWindowStart >= 1000) {
+            rateWindowStart = now;
+            rateWindowCount = 0;
+        }
+        rateWindowCount += 1;
+        if (rateWindowCount > NETWORK.abusiveMessagesPerSecond) {
+            socket.terminate();
+            return;
+        }
+        if (rateWindowCount > NETWORK.messagesPerSecond) return;
+
         let message;
         try {
             message = JSON.parse(rawMessage.toString());
@@ -1504,8 +1938,15 @@ wss.on("connection", socket => {
                 projectileCount: PROGRESSION.baseProjectiles,
                 pendingLevelUps: 0,
                 deadUntil: 0,
-                input: { dx: 0, dy: 0, sprint: false },
                 stamina: SPRINT.maxStamina,
+                sprinting: false,
+                epoch: 0,
+                moveQueue: [],
+                moveBudgetMs: MOVEMENT.initialBudgetMs,
+                lastProcessedSeq: 0,
+                lastReceivedSeq: 0,
+                lastMoveAt: 0,
+                exitArmed: false,
                 npcTrust: {},
                 lastChat: 0,
                 lastShot: 0,
@@ -1524,7 +1965,11 @@ wss.on("connection", socket => {
                 id: playerId,
                 worldPassword: mode === "create" ? world.password : null,
                 mapId: requestedMapId,
-                map: publicMap(mapState.definition)
+                map: publicMap(mapState.definition),
+                physics: publicPhysics(),
+                enemyTypes: publicEnemyTypes(),
+                tickRate: TICK_RATE,
+                you: publicPlayer(player)
             });
 
             broadcastMapState(world, requestedMapId);
@@ -1538,13 +1983,20 @@ wss.on("connection", socket => {
         if (!player) return;
 
         if (message.type === "input") {
-            const dx = Number(message.dx);
-            const dy = Number(message.dy);
-            if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+            // { s: secuencia, e: epoch, c: [[dx, dy, sprint, pasos], ...] }
+            const seq = Number(message.s);
+            if (!Number.isInteger(seq) || seq <= player.lastReceivedSeq) return;
+            player.lastReceivedSeq = seq;
 
-            player.input.dx = clamp(dx, -1, 1);
-            player.input.dy = clamp(dy, -1, 1);
-            player.input.sprint = Boolean(message.sprint);
+            const commands = parseMoveCommands(message.c);
+            // Inputs de antes de un teletransporte/muerte: se confirman pero se descartan.
+            if (!commands || message.e !== player.epoch || player.health <= 0) {
+                if (player.moveQueue.length === 0) player.lastProcessedSeq = seq;
+                return;
+            }
+
+            if (player.moveQueue.length >= MOVEMENT.maxQueuedMessages) player.moveQueue.shift();
+            player.moveQueue.push({ seq, commands: commands.list, steps: commands.steps });
             return;
         }
 
@@ -1654,38 +2106,22 @@ let lastTick = Date.now();
 
 const gameLoop = setInterval(() => {
     const now = Date.now();
-    const deltaSeconds = Math.min((now - lastTick) / 1000, 0.1);
+    const elapsedMs = now - lastTick;
+    const deltaSeconds = Math.min(elapsedMs / 1000, 0.1);
     lastTick = now;
 
     for (const world of worlds.values()) {
         for (const player of world.players.values()) {
-            let mapState = world.maps.get(player.mapId);
-            if (updatePlayerRespawn(mapState, player, now)) {
-                mapState = world.maps.get(player.mapId);
-            }
+            const mapState = world.maps.get(player.mapId);
+            updatePlayerRespawn(mapState, player, now);
 
             if (player.health <= 0) {
                 player.moving = false;
+                player.moveQueue.length = 0;
                 continue;
             }
 
-            const { dx, dy } = player.input;
-            player.moving = Math.abs(dx) > 0 || Math.abs(dy) > 0;
-            const sprinting = player.moving && player.input.sprint && player.stamina >= SPRINT.minimumToStart;
-            if (sprinting) player.stamina = Math.max(0, player.stamina - SPRINT.drainPerSecond * deltaSeconds);
-            else player.stamina = Math.min(SPRINT.maxStamina, player.stamina + SPRINT.recoverPerSecond * deltaSeconds);
-
-            if (player.moving) {
-                if (Math.abs(dx) > Math.abs(dy)) {
-                    player.direction = dx > 0 ? "right" : "left";
-                } else {
-                    player.direction = dy > 0 ? "down" : "up";
-                }
-
-                tryMove(mapState.definition, player, dx, dy, deltaSeconds, PLAYER.radius, PLAYER.speed * (sprinting ? SPRINT.multiplier : 1));
-            }
-
-            checkMapTransition(world, player);
+            processPlayerMovement(world, player, elapsedMs, now);
         }
 
         for (const mapState of world.maps.values()) {

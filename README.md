@@ -19,7 +19,9 @@ Health: /health
 Añade game.n3daxa.es como Custom Domain y configura el DNS que indique Render.
 
 ## Movimiento
-El servidor actualiza el mundo a 20 Hz. El cliente envía intención de movimiento, predice el jugador propio y suaviza visualmente los jugadores remotos.
+El servidor actualiza el mundo a 20 Hz. El cliente envía su movimiento en pasos fijos de 1/60 s; cliente y servidor ejecutan la misma simulación, así que el cliente predice su posición y la reconcilia con la del servidor sin tirones. Los jugadores remotos, enemigos y proyectiles se dibujan interpolando entre estados del servidor, con un retardo que se adapta a la calidad de la red.
+
+Las capas de los mapas se descargan aparte por HTTP (`/mapdata/...`), comprimidas y cacheadas por el navegador. Añade `?debug` a la URL para ver las zonas de colisión.
 
 ## Chat
 El chat es global, temporal y no persistente. El servidor limita mensajes a 160 caracteres y aplica un cooldown básico.

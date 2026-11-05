@@ -12874,20 +12874,21 @@ window.gameMapData = {
       "id": "entity_49_21",
       "type": "teleport",
       "attributes": {
-        "targetMap": "map2.js",
-        "entity_ID": "entity_5_21"
+        "targetMap": "map2",
+        "targetEntityID": "entity_5_21"
       }
     },
     "3,6": {
       "id": "entity_3_6",
       "type": "teleport",
       "attributes": {
-        "targetMap": "map3.js"
+        "targetMap": "map3",
+        "targetEntityID": "entity_47_12"
       }
     }
   },
   "worldInfo": {
-	"thumbnail": "/maps/previews/ejemplomapa1.png",
+    "thumbnail": "/maps/previews/ejemplomapa1.png",
     "description": "Una pradera abierta, ideal para comenzar la aventura.",
     "difficulty": "Baja",
     "type": "Pradera",

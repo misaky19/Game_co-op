@@ -250847,6 +250847,14 @@ window.gameMapData = {
       "id": "entity_47_12",
       "type": "spawn",
       "attributes": {}
+    },
+    "47,9": {
+      "id": "entity_47_9",
+      "type": "teleport",
+      "attributes": {
+        "targetMap": "ejemplomapa1",
+        "targetEntityID": "entity_3_6"
+      }
     }
   }
 };

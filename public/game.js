@@ -114,11 +114,56 @@ let localProgression = {
     pendingLevelUps: 0
 };
 
+// Estado predicho del jugador propio. x/y es la simulación; renderX/renderY
+// es lo que se dibuja (interpolado entre pasos + corrección suavizada).
 let localPlayer = {
     x: 600,
     y: 400,
-    direction: "down"
+    prevX: 600,
+    prevY: 400,
+    renderX: 600,
+    renderY: 400,
+    errorX: 0,
+    errorY: 0,
+    direction: "down",
+    moving: false,
+    stamina: 100,
+    sprinting: false
 };
+
+// Constantes de movimiento: el servidor las envía en "welcome" para que la
+// predicción del cliente sea idéntica a la simulación del servidor.
+let physics = {
+    stepMs: 1000 / 60,
+    radius: 6,
+    speed: 180,
+    sprintMultiplier: 1.55,
+    maxStamina: 100,
+    drainPerSecond: 28,
+    recoverPerSecond: 18,
+    minimumToStart: 8
+};
+let enemyTypeInfo = {};
+let movementEpoch = 0;
+let inputSeq = 0;
+let pendingInputs = [];   // inputs enviados aún no confirmados por el servidor
+let currentCommands = []; // pasos acumulados desde el último envío [[dx, dy, sprint, n], ...]
+let currentSteps = 0;
+let stepAccumulator = 0;
+let lastSentMoving = false;
+let lastSentSprint = 0;
+
+// Interpolación de entidades remotas: se dibujan ligeramente en el pasado
+// (interpDelay) para tener siempre dos estados entre los que interpolar,
+// aunque la red del móvil entregue los paquetes a trompicones.
+const net = {
+    clockOffset: null,
+    jitter: 0,
+    interpDelay: 110,
+    snapshotIntervalMs: 50
+};
+
+const DEBUG = new URLSearchParams(window.location.search).has("debug");
 
 let cameraZoom = 2.0; //1.5 antes
 let currentCamera = {
@@ -134,20 +179,18 @@ let currentCamera = {
 const tileImageCache = new Map();
 const playerSpriteImages = new Map();
 const tintedPlayerSpriteCache = new Map();
-let currentMapRender = {
-    id: null,
-    tilesets: new Map(),
-    hasTileLayers: false,
-    staticCanvas: null,
-    staticReady: false,
-    animatedTiles: []
-};
+const mapRenderRequests = new Map(); // url -> Promise con los datos de dibujo
+let currentMapRender = createEmptyMapRender();
 
 let lastFrameTime = performance.now();
 let lastInputSent = 0;
 
-const INPUT_INTERVAL = 50;
-const REMOTE_SMOOTHING = 12;
+const INPUT_SEND_INTERVAL = 50;       // ms entre envíos mientras te mueves
+const IDLE_INPUT_SEND_INTERVAL = 150; // ms entre envíos estando quieto
+const MAX_FRAME_DELTA_MS = 250;
+const SNAP_DISTANCE = 64;             // corrección mayor que esto: salto directo
+const CHUNK_SIZE = 256;               // px de mundo por trozo de mapa cacheado
+const MAX_CACHED_CHUNKS = 48;
 const PLAYER_SPRITE_COLUMNS = 3;
 const PLAYER_SPRITE_ROWS = 4;
 const PLAYER_SPRITE_WIDTH = 16;
@@ -177,7 +220,6 @@ const PLAYER_PALETTE = {
         ["#321d00", 0.52]
     ])
 };
-let lastSentInput = { dx: 0, dy: 0, sprint: false };
 
 async function loadMapOptions() {
     try {
@@ -473,8 +515,8 @@ function getNearestEnemyDirection() {
 
     for (const enemy of enemies.values()) {
         const distance = Math.hypot(
-            enemy.renderX - localPlayer.x,
-            enemy.renderY - localPlayer.y
+            enemy.renderX - localPlayer.renderX,
+            enemy.renderY - localPlayer.renderY
         );
 
         if (distance < nearestDistance) {
@@ -485,8 +527,8 @@ function getNearestEnemyDirection() {
 
     if (!nearestEnemy) return null;
 
-    const dx = nearestEnemy.renderX - localPlayer.x;
-    const dy = nearestEnemy.renderY - localPlayer.y;
+    const dx = nearestEnemy.renderX - localPlayer.renderX;
+    const dy = nearestEnemy.renderY - localPlayer.renderY;
     const length = Math.hypot(dx, dy);
 
     return length > 0 ? { dx: dx / length, dy: dy / length } : null;
@@ -517,8 +559,8 @@ canvas.addEventListener("mousedown", event => {
         requestNpcInteraction(clickedNpc.id);
         return;
     }
-    const dx = targetX - localPlayer.x;
-    const dy = targetY - localPlayer.y;
+    const dx = targetX - localPlayer.renderX;
+    const dy = targetY - localPlayer.renderY;
     const length = Math.hypot(dx, dy);
 
     if (length < 1) return;
@@ -609,7 +651,7 @@ function interactWithNearestNpc() {
     let nearest = null;
     let distance = Infinity;
     for (const npc of npcs.values()) {
-        const current = Math.hypot(npc.renderX - localPlayer.x, npc.renderY - localPlayer.y);
+        const current = Math.hypot(npc.renderX - localPlayer.renderX, npc.renderY - localPlayer.renderY);
         if (current < distance) { nearest = npc; distance = current; }
     }
     if (nearest && distance <= 62) requestNpcInteraction(nearest.id);
@@ -716,8 +758,12 @@ function handleServerMessage(message) {
 
     if (message.type === "welcome") {
         myId = message.id;
+        if (message.physics) physics = { ...physics, ...message.physics };
+        if (message.enemyTypes) enemyTypeInfo = message.enemyTypes;
+        if (message.tickRate) net.snapshotIntervalMs = 1000 / message.tickRate;
 
         setCurrentMap(message.map);
+        if (message.you) resetLocalPlayer(message.you);
 
         loginScreen.classList.add("hidden");
         gameScreen.classList.remove("hidden");
@@ -740,14 +786,17 @@ function handleServerMessage(message) {
         enemies.clear();
         npcs.clear();
         projectiles.clear();
+        if (message.you) resetLocalPlayer(message.you);
         return;
     }
 
-    if (message.type === "players") {
-        updatePlayersFromServer(message.players);
-        updateEnemiesFromServer(message.enemies || []);
-        updateNpcsFromServer(message.npcs || []);
-        updateProjectilesFromServer(message.projectiles || []);
+    if (message.type === "state") {
+        updateClock(message.t);
+        updatePlayersFromServer(message.players || [], message.t);
+        updateEnemiesFromServer(message.enemies || [], message.t);
+        updateNpcsFromServer(message.npcs || [], message.t);
+        updateProjectilesFromServer(message.projectiles || [], message.t);
+        if (message.you) updateOwnState(message.you);
         return;
     }
 
@@ -783,198 +832,165 @@ function handleServerMessage(message) {
     }
 }
 
-// function setCurrentMap(nextMap) {
-//     if (!nextMap) return;
+// --- Red: reloj e interpolación -------------------------------------------
 
-//     map = nextMap;
-//     canvas.width = VIEWPORT_WIDTH;
-//     canvas.height = VIEWPORT_HEIGHT;
-//     configureRenderingContext(ctx);
-//     prepareMapRender(map);
-// }
-function setCurrentMap(nextMap) {
-    if (!nextMap) return;
+// Estima la diferencia entre el reloj del servidor y performance.now() y
+// cuánto "llegan tarde" los paquetes (jitter) para ajustar el retardo de
+// interpolación: con mala red se dibuja un poco más en el pasado, pero fluido.
+function updateClock(serverTime) {
+    if (!Number.isFinite(serverTime)) return;
+    const sample = serverTime - performance.now();
 
-    map = nextMap;
-    resizeCanvas(); // <-- Ajusta el ancho y alto del canvas al tamaño real
-    prepareMapRender(map);
-}
-
-function prepareMapRender(nextMap) {
-    const tilesets = new Map();
-
-    for (const tileset of nextMap.tilesets || []) {
-        if (!tileset || !tileset.id) continue;
-        const src = tileset.src || tileset.path || tileset.name;
-        if (!src) continue;
-
-        tilesets.set(tileset.id, {
-            ...tileset,
-            image: loadTileImage(src)
-        });
+    if (net.clockOffset === null) {
+        net.clockOffset = sample;
+        return;
     }
 
-    currentMapRender = {
-        id: nextMap.id || null,
-        tilesets,
-        hasTileLayers: (nextMap.layers || []).some(layer =>
-            layer &&
-            layer.visible !== false &&
-            layer.data &&
-            Object.keys(layer.data).length > 0
-        ),
-        staticCanvas: null,
-        staticReady: false,
-        animatedTiles: []
-    };
+    if (sample > net.clockOffset) {
+        net.clockOffset = sample;
+    } else {
+        net.clockOffset += (sample - net.clockOffset) * 0.01;
+    }
+
+    const lateness = net.clockOffset - sample;
+    const rate = lateness > net.jitter ? 0.3 : 0.02;
+    net.jitter += (lateness - net.jitter) * rate;
 }
 
-function loadTileImage(src) {
-    if (tileImageCache.has(src)) return tileImageCache.get(src);
-
-    const image = new Image();
-    image.loaded = false;
-    image.addEventListener("load", () => {
-        image.loaded = true;
-    });
-    image.addEventListener("error", () => {
-        image.failed = true;
-    });
-    image.src = src;
-    tileImageCache.set(src, image);
-    return image;
+function getRenderTime() {
+    if (net.clockOffset === null) return 0;
+    return performance.now() + net.clockOffset - net.interpDelay;
 }
 
-function getLocalMovementBounds() {
-    if (map.playableBounds) return map.playableBounds;
-
-    return {
-        x: 0,
-        y: 0,
-        w: map.width,
-        h: map.height
-    };
+function updateInterpolationDelay(deltaSeconds) {
+    const target = clampValue(net.snapshotIntervalMs * 1.5 + net.jitter * 1.5, 75, 450);
+    net.interpDelay += (target - net.interpDelay) * Math.min(1, deltaSeconds * 2);
 }
 
-function updatePlayersFromServer(serverPlayers) {
+function pushSample(entity, time, x, y) {
+    const samples = entity.samples;
+    const last = samples[samples.length - 1];
+    if (last && time <= last.t) {
+        last.x = x;
+        last.y = y;
+        return;
+    }
+    samples.push({ t: time, x, y });
+    if (samples.length > 12) samples.shift();
+}
+
+function interpolateEntity(entity, renderTime) {
+    const samples = entity.samples;
+    if (!samples || samples.length === 0) return;
+
+    if (renderTime <= samples[0].t) {
+        entity.renderX = samples[0].x;
+        entity.renderY = samples[0].y;
+        return;
+    }
+
+    for (let index = 1; index < samples.length; index++) {
+        const next = samples[index];
+        if (next.t < renderTime) continue;
+
+        const previous = samples[index - 1];
+        const jumpX = next.x - previous.x;
+        const jumpY = next.y - previous.y;
+        // Saltos grandes (reaparición, teletransporte): sin deslizarse por el mapa.
+        if (jumpX * jumpX + jumpY * jumpY > 96 * 96) {
+            entity.renderX = next.x;
+            entity.renderY = next.y;
+            return;
+        }
+
+        const amount = (renderTime - previous.t) / Math.max(1, next.t - previous.t);
+        entity.renderX = previous.x + jumpX * amount;
+        entity.renderY = previous.y + jumpY * amount;
+        return;
+    }
+
+    // Faltan datos (paquete retrasado): extrapolamos un poco con la última velocidad.
+    const last = samples[samples.length - 1];
+    const previous = samples[samples.length - 2];
+    if (!previous) {
+        entity.renderX = last.x;
+        entity.renderY = last.y;
+        return;
+    }
+
+    const ahead = Math.min(renderTime - last.t, 100);
+    const span = Math.max(1, last.t - previous.t);
+    entity.renderX = last.x + (last.x - previous.x) / span * ahead;
+    entity.renderY = last.y + (last.y - previous.y) / span * ahead;
+}
+
+function syncEntities(collection, serverEntities, time, apply) {
     const receivedIds = new Set();
 
-    for (const serverPlayer of serverPlayers) {
-        receivedIds.add(serverPlayer.id);
+    for (const serverEntity of serverEntities) {
+        receivedIds.add(serverEntity.i);
+        let entity = collection.get(serverEntity.i);
 
-        let player = players.get(serverPlayer.id);
-
-        if (!player) {
-            player = {
-                ...serverPlayer,
-                serverX: serverPlayer.x,
-                serverY: serverPlayer.y,
-                renderX: serverPlayer.x,
-                renderY: serverPlayer.y
+        if (!entity) {
+            entity = {
+                id: serverEntity.i,
+                samples: [],
+                renderX: serverEntity.x,
+                renderY: serverEntity.y
             };
-
-            players.set(serverPlayer.id, player);
-        } else {
-            player.serverX = serverPlayer.x;
-            player.serverY = serverPlayer.y;
-            player.direction = serverPlayer.direction;
-            player.moving = serverPlayer.moving;
-            player.name = serverPlayer.name;
-            player.appearance = serverPlayer.appearance;
-            player.health = serverPlayer.health;
-            player.maxHealth = serverPlayer.maxHealth;
-            player.level = serverPlayer.level;
-            player.xp = serverPlayer.xp;
-            player.xpToNext = serverPlayer.xpToNext;
-            player.kills = serverPlayer.kills;
-            player.damage = serverPlayer.damage;
-            player.projectileCount = serverPlayer.projectileCount;
-            player.pendingLevelUps = serverPlayer.pendingLevelUps;
+            collection.set(serverEntity.i, entity);
         }
 
-        if (serverPlayer.id === myId) {
-            localHealth = serverPlayer.health;
-            localMaxHealth = serverPlayer.maxHealth;
-            localStamina = serverPlayer.stamina ?? localStamina;
-            localMaxStamina = serverPlayer.maxStamina ?? localMaxStamina;
-            updateHealthDisplay();
-            updateLocalProgression(serverPlayer);
-
-            const distance = Math.hypot(
-                localPlayer.x - serverPlayer.x,
-                localPlayer.y - serverPlayer.y
-            );
-
-            // REEMPLAZA EL IF/ELSE POR ESTE:
-            if (distance > 60) {
-                // Solo salto si hay desincronización crítica (teleport o lag spike)
-                localPlayer.x = serverPlayer.x;
-                localPlayer.y = serverPlayer.y;
-            } else if (distance > 3) {
-                // ZONA MUERTA: Si la diferencia es menor a 3px (contra una pared o al detenerse),
-                // IGNORAMOS la corrección para evitar el tirón o rebote elástico.
-                // Solo corregimos suavemente si la discrepancia es real (> 3px):
-                localPlayer.x += (serverPlayer.x - localPlayer.x) * 0.12;
-                localPlayer.y += (serverPlayer.y - localPlayer.y) * 0.12;
-            }
-
-            localPlayer.direction = serverPlayer.direction;
-        }
+        apply(entity, serverEntity);
+        pushSample(entity, time, serverEntity.x, serverEntity.y);
     }
 
-    for (const id of players.keys()) {
-        if (!receivedIds.has(id)) players.delete(id);
+    for (const id of collection.keys()) {
+        if (!receivedIds.has(id)) collection.delete(id);
     }
+}
+
+function updatePlayersFromServer(serverPlayers, time) {
+    syncEntities(players, serverPlayers, time, (player, data) => {
+        player.name = data.n;
+        player.direction = data.d;
+        player.moving = Boolean(data.m);
+        player.health = data.h;
+        player.maxHealth = data.mh;
+        player.appearance = data.a;
+    });
 
     playerCount.textContent =
         `${players.size} ${players.size === 1 ? "jugador" : "jugadores"}`;
 }
 
-function updateEnemiesFromServer(serverEnemies) {
-    const receivedIds = new Set();
-
-    for (const serverEnemy of serverEnemies) {
-        receivedIds.add(serverEnemy.id);
-
-        let enemy = enemies.get(serverEnemy.id);
-        if (!enemy) {
-            enemy = {
-                ...serverEnemy,
-                serverX: serverEnemy.x,
-                serverY: serverEnemy.y,
-                renderX: serverEnemy.x,
-                renderY: serverEnemy.y
-            };
-            enemies.set(serverEnemy.id, enemy);
-        } else {
-            enemy.serverX = serverEnemy.x;
-            enemy.serverY = serverEnemy.y;
-            enemy.state = serverEnemy.state;
-            enemy.health = serverEnemy.health;
-            enemy.maxHealth = serverEnemy.maxHealth;
-            enemy.type = serverEnemy.type;
-            enemy.ai = serverEnemy.ai;
-            enemy.name = serverEnemy.name;
-            enemy.radius = serverEnemy.radius;
-            enemy.color = serverEnemy.color;
-            enemy.shape = serverEnemy.shape;
-        }
-    }
-
-    for (const id of enemies.keys()) {
-        if (!receivedIds.has(id)) enemies.delete(id);
-    }
+function updateEnemiesFromServer(serverEnemies, time) {
+    syncEntities(enemies, serverEnemies, time, (enemy, data) => {
+        const type = enemyTypeInfo[data.t] || {};
+        enemy.type = data.t;
+        enemy.state = data.s;
+        enemy.health = data.h;
+        enemy.maxHealth = type.maxHealth ?? data.h;
+        enemy.name = type.name;
+        enemy.radius = type.radius;
+        enemy.color = type.color;
+        enemy.shape = type.shape;
+    });
 }
 
-function updateNpcsFromServer(serverNpcs) {
-    const receivedIds = new Set();
-    for (const serverNpc of serverNpcs) {
-        receivedIds.add(serverNpc.id);
-        const npc = npcs.get(serverNpc.id) || { id: serverNpc.id, renderX: serverNpc.x, renderY: serverNpc.y };
-        Object.assign(npc, serverNpc, { serverX: serverNpc.x, serverY: serverNpc.y });
-        npcs.set(npc.id, npc);
-    }
-    for (const id of npcs.keys()) if (!receivedIds.has(id)) npcs.delete(id);
+function updateNpcsFromServer(serverNpcs, time) {
+    syncEntities(npcs, serverNpcs, time, (npc, data) => {
+        npc.name = data.n;
+        npc.color = data.c;
+        npc.radius = 10;
+        npc.following = Boolean(myId) && data.f === myId;
+    });
+}
+
+function updateProjectilesFromServer(serverProjectiles, time) {
+    syncEntities(projectiles, serverProjectiles, time, (projectile, data) => {
+        projectile.color = data.n ? "#71d7ff" : "#f9d65c";
+    });
 }
 
 function showNpcDetails(npc) {
@@ -999,31 +1015,383 @@ function showNpcDetails(npc) {
     npcPanel.classList.remove("hidden");
 }
 
-function updateProjectilesFromServer(serverProjectiles) {
-    const receivedIds = new Set();
+// --- Jugador propio: predicción y reconciliación ---------------------------
 
-    for (const serverProjectile of serverProjectiles) {
-        receivedIds.add(serverProjectile.id);
+function resetLocalPlayer(you) {
+    movementEpoch = you.epoch ?? movementEpoch;
+    pendingInputs = [];
+    currentCommands = [];
+    currentSteps = 0;
+    stepAccumulator = 0;
 
-        let projectile = projectiles.get(serverProjectile.id);
-        if (!projectile) {
-            projectile = {
-                ...serverProjectile,
-                serverX: serverProjectile.x,
-                serverY: serverProjectile.y,
-                renderX: serverProjectile.x,
-                renderY: serverProjectile.y
-            };
-            projectiles.set(serverProjectile.id, projectile);
-        } else {
-            projectile.serverX = serverProjectile.x;
-            projectile.serverY = serverProjectile.y;
+    localPlayer.x = localPlayer.prevX = localPlayer.renderX = you.x;
+    localPlayer.y = localPlayer.prevY = localPlayer.renderY = you.y;
+    localPlayer.errorX = 0;
+    localPlayer.errorY = 0;
+    localPlayer.stamina = you.stamina ?? localPlayer.stamina;
+    localPlayer.sprinting = Boolean(you.sprinting);
+    localPlayer.moving = false;
+    if (you.direction) localPlayer.direction = you.direction;
+
+    applyOwnStats(you);
+}
+
+function applyOwnStats(you) {
+    localHealth = you.health ?? localHealth;
+    localMaxHealth = you.maxHealth ?? localMaxHealth;
+    localMaxStamina = you.maxStamina ?? localMaxStamina;
+    localStamina = localPlayer.stamina;
+    updateHealthDisplay();
+    updateLocalProgression(you);
+}
+
+// Con cada estado del servidor: partimos de su posición confirmada y
+// volvemos a aplicar los inputs que aún no ha procesado. Como cliente y
+// servidor simulan igual, normalmente el resultado coincide al píxel y no
+// hay ninguna corrección visible.
+function updateOwnState(you) {
+    if (you.epoch !== movementEpoch) {
+        resetLocalPlayer(you);
+        return;
+    }
+
+    pendingInputs = pendingInputs.filter(input => input.seq > you.ack);
+
+    const oldX = localPlayer.x;
+    const oldY = localPlayer.y;
+    const oldDirection = localPlayer.direction;
+
+    localPlayer.x = you.x;
+    localPlayer.y = you.y;
+    localPlayer.stamina = you.stamina;
+    localPlayer.sprinting = Boolean(you.sprinting);
+
+    for (const input of pendingInputs) replayCommands(input.commands);
+    replayCommands(currentCommands);
+    localPlayer.direction = oldDirection;
+
+    const correctionX = oldX - localPlayer.x;
+    const correctionY = oldY - localPlayer.y;
+    localPlayer.prevX -= correctionX;
+    localPlayer.prevY -= correctionY;
+
+    if (correctionX * correctionX + correctionY * correctionY > SNAP_DISTANCE * SNAP_DISTANCE) {
+        localPlayer.errorX = 0;
+        localPlayer.errorY = 0;
+    } else {
+        // La diferencia (si la hay) se absorbe poco a poco en el dibujo.
+        localPlayer.errorX += correctionX;
+        localPlayer.errorY += correctionY;
+    }
+
+    applyOwnStats(you);
+}
+
+function replayCommands(commands) {
+    for (const [dx, dy, sprint, count] of commands) {
+        for (let step = 0; step < count; step++) {
+            stepLocalPlayer(localPlayer, dx, dy, sprint === 1);
         }
     }
+}
 
-    for (const id of projectiles.keys()) {
-        if (!receivedIds.has(id)) projectiles.delete(id);
+function getLocalMovementBounds() {
+    if (map.playableBounds) return map.playableBounds;
+
+    return {
+        x: 0,
+        y: 0,
+        w: map.width,
+        h: map.height
+    };
+}
+
+// Gemelos exactos de isBlocked / tryMove / stepPlayer de server.js.
+function isBlockedLocal(x, y, radius) {
+    const bounds = getLocalMovementBounds();
+    if (x - radius < bounds.x) return true;
+    if (y - radius < bounds.y) return true;
+    if (x + radius > bounds.x + bounds.w) return true;
+    if (y + radius > bounds.y + bounds.h) return true;
+
+    for (const wall of map.walls || []) {
+        const closestX = clampValue(x, wall.x, wall.x + wall.w);
+        const closestY = clampValue(y, wall.y, wall.y + wall.h);
+        const distX = x - closestX;
+        const distY = y - closestY;
+        if (distX * distX + distY * distY < radius * radius) return true;
     }
+
+    return false;
+}
+
+function tryMoveLocal(entity, dx, dy, deltaSeconds, radius, speed) {
+    const length = Math.sqrt(dx * dx + dy * dy);
+    if (length > 1) {
+        dx /= length;
+        dy /= length;
+    }
+
+    const distance = speed * deltaSeconds;
+    const nextX = entity.x + dx * distance;
+    const nextY = entity.y + dy * distance;
+
+    if (!isBlockedLocal(nextX, entity.y, radius)) entity.x = nextX;
+    if (!isBlockedLocal(entity.x, nextY, radius)) entity.y = nextY;
+
+    const bounds = getLocalMovementBounds();
+    entity.x = clampValue(entity.x, bounds.x + radius, bounds.x + bounds.w - radius);
+    entity.y = clampValue(entity.y, bounds.y + radius, bounds.y + bounds.h - radius);
+}
+
+function stepLocalPlayer(state, dx, dy, sprint) {
+    const deltaSeconds = physics.stepMs / 1000;
+    const moving = dx !== 0 || dy !== 0;
+
+    if (!moving || !sprint || state.stamina <= 0) {
+        state.sprinting = false;
+    } else if (!state.sprinting && state.stamina >= physics.minimumToStart) {
+        state.sprinting = true;
+    }
+
+    const speed = physics.speed * (state.sprinting ? physics.sprintMultiplier : 1);
+
+    if (state.sprinting) {
+        state.stamina = Math.max(0, state.stamina - physics.drainPerSecond * deltaSeconds);
+    } else {
+        state.stamina = Math.min(physics.maxStamina, state.stamina + physics.recoverPerSecond * deltaSeconds);
+    }
+
+    state.moving = moving;
+    if (moving) {
+        if (Math.abs(dx) > Math.abs(dy)) {
+            state.direction = dx > 0 ? "right" : "left";
+        } else {
+            state.direction = dy > 0 ? "down" : "up";
+        }
+        tryMoveLocal(state, dx, dy, deltaSeconds, physics.radius, speed);
+    }
+}
+
+function appendCommand(dx, dy, sprint) {
+    const last = currentCommands[currentCommands.length - 1];
+    if (last && last[0] === dx && last[1] === dy && last[2] === sprint) {
+        last[3] += 1;
+    } else {
+        currentCommands.push([dx, dy, sprint, 1]);
+    }
+    currentSteps += 1;
+}
+
+function flushInputs(now) {
+    if (currentSteps === 0) return;
+
+    inputSeq += 1;
+    socket.send(JSON.stringify({
+        type: "input",
+        s: inputSeq,
+        e: movementEpoch,
+        c: currentCommands
+    }));
+
+    pendingInputs.push({ seq: inputSeq, commands: currentCommands });
+    currentCommands = [];
+    currentSteps = 0;
+    lastInputSent = now;
+}
+
+function roundInput(value) {
+    return Math.round(value * 100) / 100;
+}
+
+function updateLocalPlayer(delta) {
+    const canMove = localHealth > 0;
+    const input = getInput();
+    const dx = canMove ? roundInput(input.dx) : 0;
+    const dy = canMove ? roundInput(input.dy) : 0;
+    const sprint = canMove && input.sprint ? 1 : 0;
+
+    if (canMove) {
+        stepAccumulator = Math.min(stepAccumulator + delta * 1000, MAX_FRAME_DELTA_MS);
+
+        while (stepAccumulator >= physics.stepMs) {
+            localPlayer.prevX = localPlayer.x;
+            localPlayer.prevY = localPlayer.y;
+            stepLocalPlayer(localPlayer, dx, dy, sprint === 1);
+            appendCommand(dx, dy, sprint);
+            stepAccumulator -= physics.stepMs;
+        }
+    } else {
+        stepAccumulator = 0;
+        localPlayer.prevX = localPlayer.x;
+        localPlayer.prevY = localPlayer.y;
+        localPlayer.moving = false;
+    }
+
+    const now = performance.now();
+    const moving = dx !== 0 || dy !== 0;
+    const startedOrStopped = moving !== lastSentMoving || sprint !== lastSentSprint;
+    const interval = moving ? INPUT_SEND_INTERVAL : IDLE_INPUT_SEND_INTERVAL;
+
+    if (currentSteps > 0 && (startedOrStopped || now - lastInputSent >= interval || currentSteps >= 50)) {
+        flushInputs(now);
+        lastSentMoving = moving;
+        lastSentSprint = sprint;
+    }
+
+    localStamina = localPlayer.stamina;
+    if (staminaFill) {
+        const staminaPercent = Math.max(0, Math.min(100, localStamina / Math.max(1, localMaxStamina) * 100));
+        staminaFill.style.width = `${staminaPercent}%`;
+    }
+
+    // Posición dibujada: interpolada entre los dos últimos pasos (fluido en
+    // pantallas de 90/120 Hz) más la corrección pendiente, que se desvanece.
+    const alpha = canMove ? stepAccumulator / physics.stepMs : 1;
+    const decay = Math.exp(-delta * 12);
+    localPlayer.errorX *= decay;
+    localPlayer.errorY *= decay;
+    if (Math.abs(localPlayer.errorX) < 0.01) localPlayer.errorX = 0;
+    if (Math.abs(localPlayer.errorY) < 0.01) localPlayer.errorY = 0;
+    localPlayer.renderX = localPlayer.prevX + (localPlayer.x - localPlayer.prevX) * alpha + localPlayer.errorX;
+    localPlayer.renderY = localPlayer.prevY + (localPlayer.y - localPlayer.prevY) * alpha + localPlayer.errorY;
+}
+
+// --- Mapas: datos de dibujo descargados por HTTP y cacheados por trozos -----
+
+function createEmptyMapRender() {
+    return {
+        id: null,
+        url: null,
+        loading: false,
+        failed: false,
+        data: null,
+        tilesets: [],
+        chunks: new Map(),
+        chunkTiles: new Map(),
+        animatedTiles: []
+    };
+}
+
+function setCurrentMap(nextMap) {
+    if (!nextMap) return;
+
+    map = nextMap;
+    resizeCanvas();
+    prepareMapRender(map);
+}
+
+function requestMapRenderData(url) {
+    if (!mapRenderRequests.has(url)) {
+        const request = fetch(url)
+            .then(response => {
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                return response.json();
+            })
+            .catch(error => {
+                mapRenderRequests.delete(url);
+                throw error;
+            });
+        mapRenderRequests.set(url, request);
+    }
+    return mapRenderRequests.get(url);
+}
+
+function prepareMapRender(nextMap) {
+    const render = createEmptyMapRender();
+    render.id = nextMap.id || null;
+    render.url = nextMap.render || null;
+    currentMapRender = render;
+
+    if (!render.url) return;
+    render.loading = true;
+
+    requestMapRenderData(render.url)
+        .then(data => {
+            if (currentMapRender !== render) return;
+            buildMapRender(render, data);
+            render.loading = false;
+            // Cuando el mapa actual ya está listo, precargamos los vecinos.
+            setTimeout(() => {
+                for (const url of nextMap.prefetch || []) requestMapRenderData(url).catch(() => {});
+            }, 1000);
+        })
+        .catch(() => {
+            if (currentMapRender !== render) return;
+            render.loading = false;
+            render.failed = true;
+        });
+}
+
+function buildMapRender(render, data) {
+    const tileSize = data.tileSize || 16;
+    render.data = data;
+    render.tileSize = tileSize;
+    render.tilesets = (data.tilesets || []).map(tileset => ({
+        ...tileset,
+        image: loadTileImage(tileset.src)
+    }));
+    render.tilesetsById = new Map(render.tilesets.map(tileset => [tileset.id, tileset]));
+
+    // Agrupa los tiles por trozo (manteniendo el orden de capas) para poder
+    // dibujar solo los trozos visibles y cachearlos como imágenes.
+    // Cada capa llega como rejilla codificada por tramos (ver server.js,
+    // buildMapRenderPayload): runs = [codigo, repeticiones, ...].
+    for (const layer of data.layers || []) {
+        const runs = layer.runs || [];
+        let cell = 0;
+        for (let index = 0; index < runs.length; index += 2) {
+            const code = runs[index];
+            const count = runs[index + 1];
+            if (code === 0) {
+                cell += count;
+                continue;
+            }
+
+            const value = code - 1;
+            const tilesetIndex = Math.floor(value / 1048576);
+            const sy = Math.floor((value % 1048576) / 1024);
+            const sx = value % 1024;
+
+            for (let repeat = 0; repeat < count; repeat++, cell++) {
+                const tileX = layer.x + (cell % layer.w);
+                const tileY = layer.y + Math.floor(cell / layer.w);
+                const key = `${Math.floor(tileX * tileSize / CHUNK_SIZE)},${Math.floor(tileY * tileSize / CHUNK_SIZE)}`;
+                let list = render.chunkTiles.get(key);
+                if (!list) {
+                    list = [];
+                    render.chunkTiles.set(key, list);
+                }
+                list.push(tileX, tileY, tilesetIndex, sx, sy);
+            }
+        }
+
+        const anim = layer.anim || [];
+        for (let index = 0; index < anim.length; index += 3) {
+            render.animatedTiles.push({
+                x: anim[index] * tileSize,
+                y: anim[index + 1] * tileSize,
+                animationId: anim[index + 2]
+            });
+        }
+    }
+}
+
+function loadTileImage(src) {
+    if (tileImageCache.has(src)) return tileImageCache.get(src);
+
+    const image = new Image();
+    image.loaded = false;
+    image.decoding = "async";
+    image.addEventListener("load", () => {
+        image.loaded = true;
+    });
+    image.addEventListener("error", () => {
+        image.failed = true;
+    });
+    image.src = src;
+    tileImageCache.set(src, image);
+    return image;
 }
 
 function updateHealthDisplay() {
@@ -1092,169 +1460,29 @@ function getInput() {
         dy /= length;
     }
 
-    return { dx, dy, sprint: (keys.has("shift") || sprintTouchActive) && localStamina > 0 };
+    // La regla de estamina (mínimo para empezar a esprintar) la aplica stepLocalPlayer.
+    return { dx, dy, sprint: keys.has("shift") || sprintTouchActive };
 }
-
-function canMoveTo(targetX, targetY, radius = 6) {
-    const bounds = getLocalMovementBounds();
-
-    if (targetX - radius < bounds.x) return false;
-    if (targetY - radius < bounds.y) return false;
-    if (targetX + radius > bounds.x + bounds.w) return false;
-    if (targetY + radius > bounds.y + bounds.h) return false;
-
-    for (const wall of map.walls || []) {
-        const closestX = Math.max(wall.x, Math.min(targetX, wall.x + wall.w));
-        const closestY = Math.max(wall.y, Math.min(targetY, wall.y + wall.h));
-
-        const distX = targetX - closestX;
-        const distY = targetY - closestY;
-
-        if (distX * distX + distY * distY < radius * radius) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// function update(delta) {
-//     if (!myId || !socket || socket.readyState !== WebSocket.OPEN) return;
-
-//     const input = getInput();
-
-//     const moving =
-//         Math.abs(input.dx) > 0 ||
-//         Math.abs(input.dy) > 0;
-
-//     // Predicción local.
-//     if (moving) {
-//         const speed = 180;
-
-//         localPlayer.x += input.dx * speed * delta;
-//         localPlayer.y += input.dy * speed * delta;
-
-//         const bounds = getLocalMovementBounds();
-//         localPlayer.x = Math.max(bounds.x + 6, Math.min(bounds.x + bounds.w - 6, localPlayer.x));
-//         localPlayer.y = Math.max(bounds.y + 6, Math.min(bounds.y + bounds.h - 6, localPlayer.y));
-
-//         if (Math.abs(input.dx) > Math.abs(input.dy)) {
-//             localPlayer.direction = input.dx > 0 ? "right" : "left";
-//         } else {
-//             localPlayer.direction = input.dy > 0 ? "down" : "up";
-//         }
-//     }
-
-//     // Enviamos intención, no posición.
-//     const now = performance.now();
-
-//     if (now - lastInputSent >= INPUT_INTERVAL) {
-//         socket.send(JSON.stringify({
-//             type: "input",
-//             dx: input.dx,
-//             dy: input.dy
-//         }));
-
-//         lastInputSent = now;
-//     }
-
-//     // Suavizado de jugadores remotos.
-//     for (const player of players.values()) {
-//         if (player.id === myId) continue;
-
-//         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-
-//         player.renderX +=
-//             (player.serverX - player.renderX) * smoothing;
-
-//         player.renderY +=
-//             (player.serverY - player.renderY) * smoothing;
-//     }
-
-//     for (const enemy of enemies.values()) {
-//         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-//         enemy.renderX += (enemy.serverX - enemy.renderX) * smoothing;
-//         enemy.renderY += (enemy.serverY - enemy.renderY) * smoothing;
-//     }
-
-//     for (const projectile of projectiles.values()) {
-//         const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-//         projectile.renderX += (projectile.serverX - projectile.renderX) * smoothing;
-//         projectile.renderY += (projectile.serverY - projectile.renderY) * smoothing;
-//     }
-// }
 
 function update(delta) {
     if (!myId || !socket || socket.readyState !== WebSocket.OPEN) return;
 
-    const input = getInput();
-    const moving = Math.abs(input.dx) > 0 || Math.abs(input.dy) > 0;
+    updateLocalPlayer(delta);
+    updateInterpolationDelay(delta);
 
-    // Movimiento local con colisión
-    if (moving) {
-        const speed = input.sprint ? 279 : 180;
-        const radius = 6;
-
-        const moveStepX = input.dx * speed * delta;
-        const moveStepY = input.dy * speed * delta;
-
-        // Si el paso completo cabe, avanza. Si choca, no avanza (se frena en seco)
-        if (canMoveTo(localPlayer.x + moveStepX, localPlayer.y, radius)) {
-            localPlayer.x += moveStepX;
-        }
-        if (canMoveTo(localPlayer.x, localPlayer.y + moveStepY, radius)) {
-            localPlayer.y += moveStepY;
-        }
-
-        if (Math.abs(input.dx) > Math.abs(input.dy)) {
-            localPlayer.direction = input.dx > 0 ? "right" : "left";
-        } else {
-            localPlayer.direction = input.dy > 0 ? "down" : "up";
-        }
-    }
-
-    // ENVÍO DE INPUT INTELIGENTE (Solución clave al rebote al soltar teclas):
-    const now = performance.now();
-    const inputChanged = input.dx !== lastSentInput.dx || input.dy !== lastSentInput.dy || input.sprint !== lastSentInput.sprint;
-
-    // Si soltaste la tecla (o cambiaste de dirección), enviamos INMEDIATAMENTE
-    // sin esperar al intervalo de 50ms para que el servidor no siga caminando de más:
-    if (inputChanged || now - lastInputSent >= INPUT_INTERVAL) {
-        socket.send(JSON.stringify({
-            type: "input",
-            dx: input.dx,
-            dy: input.dy,
-            sprint: input.sprint
-        }));
-
-        lastInputSent = now;
-        lastSentInput = { dx: input.dx, dy: input.dy, sprint: input.sprint };
-    }
-
-    // Suavizado de entidades remotas...
+    const renderTime = getRenderTime();
     for (const player of players.values()) {
-        if (player.id === myId) continue;
-        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-        player.renderX += (player.serverX - player.renderX) * smoothing;
-        player.renderY += (player.serverY - player.renderY) * smoothing;
+        if (player.id !== myId) interpolateEntity(player, renderTime);
     }
+    for (const enemy of enemies.values()) interpolateEntity(enemy, renderTime);
+    for (const npc of npcs.values()) interpolateEntity(npc, renderTime);
+    for (const projectile of projectiles.values()) interpolateEntity(projectile, renderTime);
+}
 
-    for (const enemy of enemies.values()) {
-        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-        enemy.renderX += (enemy.serverX - enemy.renderX) * smoothing;
-        enemy.renderY += (enemy.serverY - enemy.renderY) * smoothing;
-    }
-
-    for (const npc of npcs.values()) {
-        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-        npc.renderX += (npc.serverX - npc.renderX) * smoothing;
-        npc.renderY += (npc.serverY - npc.renderY) * smoothing;
-    }
-
-    for (const projectile of projectiles.values()) {
-        const smoothing = 1 - Math.exp(-REMOTE_SMOOTHING * delta);
-        projectile.renderX += (projectile.serverX - projectile.renderX) * smoothing;
-        projectile.renderY += (projectile.serverY - projectile.renderY) * smoothing;
-    }
+// Redondea a píxeles de pantalla: evita que los sprites "tiemblen" un píxel
+// respecto al fondo cuando la cámara se mueve.
+function snapToScreen(value) {
+    return Math.round(value * currentCamera.zoom) / currentCamera.zoom;
 }
 
 function draw() {
@@ -1279,8 +1507,8 @@ function draw() {
 
     const orderedPlayers = Array.from(players.values())
         .sort((a, b) => {
-            const ay = a.id === myId ? localPlayer.y : a.renderY;
-            const by = b.id === myId ? localPlayer.y : b.renderY;
+            const ay = a.id === myId ? localPlayer.renderY : a.renderY;
+            const by = b.id === myId ? localPlayer.renderY : b.renderY;
             return ay - by;
         });
 
@@ -1288,9 +1516,10 @@ function draw() {
         if (player.id === myId) {
             drawPlayer({
                 ...player,
-                x: localPlayer.x,
-                y: localPlayer.y,
-                direction: localPlayer.direction
+                x: localPlayer.renderX,
+                y: localPlayer.renderY,
+                direction: localPlayer.direction,
+                moving: localPlayer.moving
             });
         } else {
             drawPlayer({
@@ -1302,6 +1531,22 @@ function draw() {
     }
 
     ctx.restore();
+
+    if (currentMapRender.loading || currentMapRender.failed) {
+        ctx.font = "bold 14px system-ui";
+        ctx.textAlign = "center";
+        ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+        ctx.fillRect(canvas.width / 2 - 90, 16, 180, 28);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(currentMapRender.failed ? "No se pudo cargar el mapa" : "Cargando mapa...", canvas.width / 2, 35);
+        if (currentMapRender.failed && !currentMapRender.retryScheduled) {
+            currentMapRender.retryScheduled = true;
+            const failedRender = currentMapRender;
+            setTimeout(() => {
+                if (currentMapRender === failedRender) prepareMapRender(map);
+            }, 3000);
+        }
+    }
 }
 
 function drawNpc(npc) {
@@ -1327,7 +1572,7 @@ function getCameraTranslation() {
     if (bounds.w > visibleWorldWidth) {
         const minCameraX = visibleWorldWidth / 2;
         const maxCameraX = bounds.w - visibleWorldWidth / 2;
-        cameraX = bounds.x + clampValue(localPlayer.x - bounds.x, minCameraX, maxCameraX);
+        cameraX = bounds.x + clampValue(localPlayer.renderX - bounds.x, minCameraX, maxCameraX);
     } else {
         // Si el mapa es pequeño, centramos el mapa directamente
         cameraX = bounds.x + bounds.w / 2;
@@ -1337,14 +1582,16 @@ function getCameraTranslation() {
     if (bounds.h > visibleWorldHeight) {
         const minCameraY = visibleWorldHeight / 2;
         const maxCameraY = bounds.h - visibleWorldHeight / 2;
-        cameraY = bounds.y + clampValue(localPlayer.y - bounds.y, minCameraY, maxCameraY);
+        cameraY = bounds.y + clampValue(localPlayer.renderY - bounds.y, minCameraY, maxCameraY);
     } else {
         cameraY = bounds.y + bounds.h / 2;
     }
 
+    // Se redondean por separado el centro y la posición escalada para que el
+    // jugador propio quede siempre en el mismo píxel de pantalla (sin temblor).
     return {
-        x: Math.round(canvas.width / 2 - cameraX * zoom),
-        y: Math.round(canvas.height / 2 - cameraY * zoom),
+        x: Math.round(canvas.width / 2) - Math.round(cameraX * zoom),
+        y: Math.round(canvas.height / 2) - Math.round(cameraY * zoom),
         zoom,
         worldX: cameraX - visibleWorldWidth / 2,
         worldY: cameraY - visibleWorldHeight / 2,
@@ -1463,55 +1710,21 @@ function drawProjectile(projectile) {
     ctx.stroke();
 }
 
-// function drawWorld() {
-//     ctx.fillStyle = currentMapRender.hasTileLayers
-//         ? "#000000"
-//         : map.visuals?.background || "#5d9650";
-//     fillVisibleWorldRect();
-
-//     if (currentMapRender.hasTileLayers) {
-//         if (ensureStaticMapCache()) {
-//             drawStaticMapCache();
-//             drawAnimatedTiles();
-//         } else {
-//             drawTileLayers();
-//         }
-//     } else {
-//         drawFallbackGroundPattern();
-//     }
-
-//     for (const wall of map.walls) {
-//         if (!rectIntersectsCamera(wall.x, wall.y, wall.w, wall.h, 24)) continue;
-//         if (!currentMapRender.hasTileLayers) drawWall(wall);
-//     }
-
-//     for (const exit of map.exits || []) {
-//         if (!rectIntersectsCamera(exit.x, exit.y, exit.w, exit.h, 24)) continue;
-//         ctx.fillStyle = "rgba(116, 223, 154, 0.55)";
-//         ctx.fillRect(exit.x, exit.y, exit.w, exit.h);
-//     }
-// }
 function drawWorld() {
-    ctx.fillStyle = currentMapRender.hasTileLayers
-        ? "#000000"
-        : map.visuals?.background || "#5d9650";
-    
-    // Rellenamos el área completa del mapa (evita franjas negras cortadas)
-    ctx.fillRect(0, 0, map.width, map.height);
+    const hasTiles = Boolean(currentMapRender.url);
+    ctx.fillStyle = hasTiles ? "#000000" : map.visuals?.background || "#5d9650";
+    fillVisibleWorldRect();
 
-    if (currentMapRender.hasTileLayers) {
-        if (ensureStaticMapCache()) {
-            drawStaticMapCache();
+    if (hasTiles) {
+        if (currentMapRender.data) {
+            drawVisibleChunks();
             drawAnimatedTiles();
-        } else {
-            drawTileLayers();
         }
     } else {
         drawFallbackGroundPattern();
-    }
-
-    for (const wall of map.walls) {
-        if (!currentMapRender.hasTileLayers) drawWall(wall);
+        for (const wall of map.walls || []) {
+            if (rectIntersectsCamera(wall.x, wall.y, wall.w, wall.h)) drawWall(wall);
+        }
     }
 
     for (const exit of map.exits || []) {
@@ -1520,13 +1733,12 @@ function drawWorld() {
     }
 }
 
-
 function fillVisibleWorldRect() {
     const x = Math.floor(Math.max(0, currentCamera.worldX - 2));
     const y = Math.floor(Math.max(0, currentCamera.worldY - 2));
     const w = Math.ceil(Math.min(map.width - x, currentCamera.visibleWorldWidth + 4));
     const h = Math.ceil(Math.min(map.height - y, currentCamera.visibleWorldHeight + 4));
-    ctx.fillRect(x, y, w, h);
+    if (w > 0 && h > 0) ctx.fillRect(x, y, w, h);
 }
 
 function rectIntersectsCamera(x, y, w, h, padding = 0) {
@@ -1543,113 +1755,96 @@ function rectIntersectsCamera(x, y, w, h, padding = 0) {
     );
 }
 
-function ensureStaticMapCache() {
-    if (currentMapRender.staticReady && currentMapRender.staticCanvas) return true;
-    if (!currentMapRender.hasTileLayers) return false;
+// Dibuja solo los trozos (CHUNK_SIZE x CHUNK_SIZE) visibles. Cada trozo se
+// pinta una vez en un canvas propio y se reutiliza; así un mapa enorme como
+// map3 (50.000 tiles) no necesita un canvas gigante que los móviles no aguantan.
+function drawVisibleChunks() {
+    const startX = Math.max(0, Math.floor(currentCamera.worldX / CHUNK_SIZE));
+    const startY = Math.max(0, Math.floor(currentCamera.worldY / CHUNK_SIZE));
+    const endX = Math.floor((currentCamera.worldX + currentCamera.visibleWorldWidth) / CHUNK_SIZE);
+    const endY = Math.floor((currentCamera.worldY + currentCamera.visibleWorldHeight) / CHUNK_SIZE);
 
-    for (const tileset of currentMapRender.tilesets.values()) {
-        const image = tileset.image;
-        if (image && !image.loaded && !image.failed) return false;
-    }
-
-    const staticCanvas = document.createElement("canvas");
-    staticCanvas.width = map.width;
-    staticCanvas.height = map.height;
-
-    const staticContext = staticCanvas.getContext("2d");
-    configureRenderingContext(staticContext);
-    staticContext.fillStyle = "#000000";
-    staticContext.fillRect(0, 0, staticCanvas.width, staticCanvas.height);
-
-    const animatedTiles = [];
-    const tileSize = map.tileSize || 16;
-
-    for (const layer of map.layers || []) {
-        if (!layer || layer.visible === false || !layer.data) continue;
-
-        for (const [position, tile] of Object.entries(layer.data)) {
-            const coordinates = parseTilePosition(position);
-            if (!coordinates || !tile) continue;
-
-            if (tile.animationId) {
-                animatedTiles.push({
-                    tile,
-                    x: coordinates.tileX * tileSize,
-                    y: coordinates.tileY * tileSize
-                });
-                continue;
-            }
-
-            const frame = getStaticTileFrame(tile);
-            if (!frame) continue;
-
-            const tileset = currentMapRender.tilesets.get(frame.tilesetId);
-            const image = tileset?.image;
-            if (!image || !image.loaded) continue;
-
-            staticContext.drawImage(
-                image,
-                frame.x * tileSize,
-                frame.y * tileSize,
-                tileSize,
-                tileSize,
-                coordinates.tileX * tileSize,
-                coordinates.tileY * tileSize,
-                tileSize,
-                tileSize
-            );
+    for (let chunkY = startY; chunkY <= endY; chunkY++) {
+        for (let chunkX = startX; chunkX <= endX; chunkX++) {
+            const chunk = getChunkCanvas(chunkX, chunkY);
+            if (chunk) ctx.drawImage(chunk, chunkX * CHUNK_SIZE, chunkY * CHUNK_SIZE);
         }
     }
-
-    currentMapRender.staticCanvas = staticCanvas;
-    currentMapRender.staticReady = true;
-    currentMapRender.animatedTiles = animatedTiles;
-    return true;
 }
 
-// function drawStaticMapCache() {
-//     const sourceX = Math.floor(Math.max(0, currentCamera.worldX - 2));
-//     const sourceY = Math.floor(Math.max(0, currentCamera.worldY - 2));
-//     const sourceW = Math.ceil(Math.min(map.width - sourceX, currentCamera.visibleWorldWidth + 4));
-//     const sourceH = Math.ceil(Math.min(map.height - sourceY, currentCamera.visibleWorldHeight + 4));
+function getChunkCanvas(chunkX, chunkY) {
+    const key = `${chunkX},${chunkY}`;
+    const render = currentMapRender;
+    const cached = render.chunks.get(key);
+    if (cached) {
+        // Lo movemos al final para que el LRU conserve los trozos recientes.
+        render.chunks.delete(key);
+        render.chunks.set(key, cached);
+        return cached;
+    }
 
-//     if (sourceW <= 0 || sourceH <= 0) return;
+    const tiles = render.chunkTiles.get(key);
+    if (!tiles) return null;
 
-//     ctx.drawImage(
-//         currentMapRender.staticCanvas,
-//         sourceX,
-//         sourceY,
-//         sourceW,
-//         sourceH,
-//         sourceX,
-//         sourceY,
-//         sourceW,
-//         sourceH
-//     );
-// }
+    // Esperamos a que estén cargadas las imágenes que usa este trozo.
+    for (let index = 2; index < tiles.length; index += 5) {
+        const image = render.tilesets[tiles[index]]?.image;
+        if (image && !image.loaded && !image.failed) return null;
+    }
 
-function drawStaticMapCache() {
-    if (!currentMapRender.staticCanvas) return;
-    ctx.drawImage(currentMapRender.staticCanvas, 0, 0);
+    const tileSize = render.tileSize;
+    const chunkCanvas = document.createElement("canvas");
+    chunkCanvas.width = CHUNK_SIZE;
+    chunkCanvas.height = CHUNK_SIZE;
+    const chunkContext = chunkCanvas.getContext("2d");
+    configureRenderingContext(chunkContext);
+
+    const originX = chunkX * CHUNK_SIZE;
+    const originY = chunkY * CHUNK_SIZE;
+    for (let index = 0; index < tiles.length; index += 5) {
+        const image = render.tilesets[tiles[index + 2]]?.image;
+        if (!image || !image.loaded) continue;
+        chunkContext.drawImage(
+            image,
+            tiles[index + 3] * tileSize,
+            tiles[index + 4] * tileSize,
+            tileSize,
+            tileSize,
+            tiles[index] * tileSize - originX,
+            tiles[index + 1] * tileSize - originY,
+            tileSize,
+            tileSize
+        );
+    }
+
+    render.chunks.set(key, chunkCanvas);
+    if (render.chunks.size > MAX_CACHED_CHUNKS) {
+        render.chunks.delete(render.chunks.keys().next().value);
+    }
+    return chunkCanvas;
 }
 
 function drawAnimatedTiles() {
-    const tileSize = map.tileSize || 16;
+    const render = currentMapRender;
+    const tileSize = render.tileSize || 16;
+    const animations = render.data?.animations || {};
+    const now = performance.now();
 
-    for (const entry of currentMapRender.animatedTiles) {
+    for (const entry of render.animatedTiles) {
         if (!rectIntersectsCamera(entry.x, entry.y, tileSize, tileSize, tileSize)) continue;
 
-        const frame = getCurrentTileFrame(entry.tile);
-        if (!frame) continue;
+        const animation = animations[entry.animationId];
+        if (!animation || !animation.frames?.length || !animation.tilesetId) continue;
 
-        const tileset = currentMapRender.tilesets.get(frame.tilesetId);
-        const image = tileset?.image;
+        const frameRate = Math.max(1, Number(animation.frameRate) || 200);
+        const frame = animation.frames[Math.floor(now / frameRate) % animation.frames.length];
+        const image = render.tilesetsById?.get(animation.tilesetId)?.image;
         if (!image || !image.loaded) continue;
 
         ctx.drawImage(
             image,
-            frame.x * tileSize,
-            frame.y * tileSize,
+            (Number(frame.x) || 0) * tileSize,
+            (Number(frame.y) || 0) * tileSize,
             tileSize,
             tileSize,
             entry.x,
@@ -1675,97 +1870,6 @@ function drawFallbackGroundPattern() {
             }
         }
     }
-}
-
-function drawTileLayers() {
-    const tileSize = map.tileSize || 16;
-    const padding = tileSize;
-    const minVisibleX = currentCamera.worldX - padding;
-    const minVisibleY = currentCamera.worldY - padding;
-    const maxVisibleX = currentCamera.worldX + currentCamera.visibleWorldWidth + padding;
-    const maxVisibleY = currentCamera.worldY + currentCamera.visibleWorldHeight + padding;
-
-    for (const layer of map.layers || []) {
-        if (!layer || layer.visible === false || !layer.data) continue;
-
-        for (const [position, tile] of Object.entries(layer.data)) {
-            const coordinates = parseTilePosition(position);
-            if (!coordinates) continue;
-
-            const destinationX = coordinates.tileX * tileSize;
-            const destinationY = coordinates.tileY * tileSize;
-            if (
-                destinationX + tileSize < minVisibleX ||
-                destinationY + tileSize < minVisibleY ||
-                destinationX > maxVisibleX ||
-                destinationY > maxVisibleY
-            ) {
-                continue;
-            }
-
-            const frame = getCurrentTileFrame(tile);
-            if (!frame) continue;
-
-            const tileset = currentMapRender.tilesets.get(frame.tilesetId);
-            const image = tileset?.image;
-            if (!image || !image.loaded) continue;
-
-            ctx.drawImage(
-                image,
-                frame.x * tileSize,
-                frame.y * tileSize,
-                tileSize,
-                tileSize,
-                destinationX,
-                destinationY,
-                tileSize,
-                tileSize
-            );
-        }
-    }
-}
-
-function parseTilePosition(position) {
-    const [tileX, tileY] = String(position).split(",").map(Number);
-    if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) return null;
-    return { tileX, tileY };
-}
-
-function getCurrentTileFrame(tile) {
-    if (!tile) return null;
-
-    if (tile.animationId) {
-        const animation = map.animations?.[tile.animationId];
-        if (!animation || !animation.frames?.length || !animation.tilesetId) return null;
-
-        const frameRate = Math.max(1, Number(animation.frameRate) || 200);
-        const frameIndex = Math.floor(performance.now() / frameRate) % animation.frames.length;
-        const frame = animation.frames[frameIndex];
-
-        return {
-            tilesetId: animation.tilesetId,
-            x: Number(frame.x) || 0,
-            y: Number(frame.y) || 0
-        };
-    }
-
-    if (!tile.tilesetId) return null;
-
-    return {
-        tilesetId: tile.tilesetId,
-        x: Number(tile.x) || 0,
-        y: Number(tile.y) || 0
-    };
-}
-
-function getStaticTileFrame(tile) {
-    if (!tile || tile.animationId || !tile.tilesetId) return null;
-
-    return {
-        tilesetId: tile.tilesetId,
-        x: Number(tile.x) || 0,
-        y: Number(tile.y) || 0
-    };
 }
 
 function drawWall(wall) {
@@ -1801,49 +1905,9 @@ function drawTree(x, y) {
     ctx.fill();
 }
 
-// function drawPlayer(player) {
-//     const x = player.x;
-//     const y = player.y;
-//     const sprite = getPlayerSprite(player);
-//     const drawWidth = PLAYER_SPRITE_WIDTH * PLAYER_SPRITE_SCALE;
-//     const drawHeight = PLAYER_SPRITE_HEIGHT * PLAYER_SPRITE_SCALE;
-
-//     ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
-//     ctx.beginPath();
-//     ctx.ellipse(x, y + 15, 16, 7, 0, 0, Math.PI * 2);
-//     ctx.fill();
-
-//     if (sprite) {
-//         ctx.drawImage(
-//             sprite,
-//             Math.round(x - drawWidth / 2),
-//             Math.round(y - drawHeight + 20),
-//             drawWidth,
-//             drawHeight
-//         );
-//     } else {
-//         drawFallbackPlayerBody(player, x, y);
-//     }
-
-//     ctx.font = "bold 13px system-ui";
-//     ctx.textAlign = "center";
-
-//     const textWidth = ctx.measureText(player.name).width;
-
-//     ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
-//     ctx.fillRect(
-//         x - textWidth / 2 - 5,
-//         y - 55,
-//         textWidth + 10,
-//         18
-//     );
-
-//     ctx.fillStyle = "#ffffff";
-//     ctx.fillText(player.name, x, y - 41);
-// }
 function drawPlayer(player) {
-    const x = player.x;
-    const y = player.y;
+    const x = snapToScreen(player.x);
+    const y = snapToScreen(player.y);
     const sprite = getPlayerSprite(player);
     const drawWidth = PLAYER_SPRITE_WIDTH * PLAYER_SPRITE_SCALE;
     const drawHeight = PLAYER_SPRITE_HEIGHT * PLAYER_SPRITE_SCALE;
@@ -1856,12 +1920,12 @@ function drawPlayer(player) {
     ctx.ellipse(x, y + 1, shadowRadiusX, shadowRadiusY, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Dibujo del sprite anclado limpiamente a los pies (en y)
+    // Sprite anclado a los pies, alineado a píxeles de pantalla
     if (sprite) {
         ctx.drawImage(
             sprite,
-            Math.round(x - drawWidth / 2),
-            Math.round(y - drawHeight + 2), // Anclaje natural a los pies
+            x - drawWidth / 2,
+            y - drawHeight + 2,
             drawWidth,
             drawHeight
         );
@@ -1869,42 +1933,28 @@ function drawPlayer(player) {
         drawFallbackPlayerBody(player, x, y);
     }
 
-    // Etiqueta del nombre: Dinámica justo encima de la cabeza (no con valor fijo -55)
+    // Etiqueta del nombre justo encima de la cabeza
     ctx.font = "bold 12px system-ui";
     ctx.textAlign = "center";
-    const textWidth = ctx.measureText(player.name).width;
-    const nameY = Math.round(y - drawHeight - 6);
+    const textWidth = ctx.measureText(player.name || "").width;
+    const nameY = y - drawHeight - 6;
 
     ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
-    ctx.fillRect(
-        Math.round(x - textWidth / 2 - 4),
-        nameY - 13,
-        textWidth + 8,
-        16
-    );
+    ctx.fillRect(x - textWidth / 2 - 4, nameY - 13, textWidth + 8, 16);
 
     ctx.fillStyle = "#ffffff";
-    ctx.fillText(player.name, x, nameY);
+    ctx.fillText(player.name || "", x, nameY);
 
-    // provisonal para mostrar la zona de colision del jugador
-    const COLLISION_RADIUS = 6; // Radio de colisión real del jugador
-
-    // 1. Círculo de colisión
-    ctx.strokeStyle = "#00ffcc"; // Color cian brillante
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(x, y, COLLISION_RADIUS, 0, Math.PI * 2);
-    ctx.stroke();
-
-    // 2. Relleno semitransparente para ver el área exacta ocupada
-    ctx.fillStyle = "rgba(0, 255, 204, 0.35)";
-    ctx.fill();
-
-    // 3. Punto rojo exacto en el centro (pivote x, y)
-    ctx.fillStyle = "#ff0055";
-    ctx.beginPath();
-    ctx.arc(x, y, 1.5, 0, Math.PI * 2);
-    ctx.fill();
+    // Zona de colisión: solo con ?debug en la URL
+    if (DEBUG) {
+        ctx.strokeStyle = "#00ffcc";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(x, y, physics.radius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = "rgba(0, 255, 204, 0.35)";
+        ctx.fill();
+    }
 }
 
 function drawFallbackPlayerBody(player, x, y) {

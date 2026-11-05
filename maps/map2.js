@@ -5157,20 +5157,26 @@ window.gameMapData = {
     "37,25": {
       "id": "entity_37_25",
       "type": "teleport",
-      "attributes": {}
+      "attributes": {
+        "targetMap": "bosque",
+        "targetEntityID": "oeste"
+      }
     },
     "5,21": {
       "id": "entity_5_21",
       "type": "teleport",
       "attributes": {
-        "targetMap": "map.js",
+        "targetMap": "ejemplomapa1",
         "targetEntityID": "entity_49_21"
       }
     },
     "24,6": {
       "id": "entity_24_6",
       "type": "teleport",
-      "attributes": {}
+      "attributes": {
+        "targetMap": "map3",
+        "targetEntityID": "entity_47_12"
+      }
     },
     "12,10": {
       "id": "entity_12_10",
